@@ -1,0 +1,7 @@
+HAI-DEF is provided under and subject to the Health AI Developer Foundations Terms of Use found at https://developers.google.com/health-ai-developer-foundations/terms
+
+ANDRY / SkinScanner modifies and fine-tunes the MedSigLIP foundation model for research on skin-lesion triage. Modified ANDRY model files and checkpoints are not original Google model files.
+
+Research only. The ANDRY model is not clinically validated, is not a medical device, and is not approved for diagnosis or treatment.
+
+Any distribution or use of MedSigLIP-derived ANDRY model weights remains subject to the Health AI Developer Foundations Terms of Use and the incorporated Prohibited Use Policy.

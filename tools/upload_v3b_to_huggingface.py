@@ -7,9 +7,7 @@ small provenance/metrics files. It does not upload raw datasets.
 
 from pathlib import Path
 import os
-from huggingface_hub import HfApi, login, create_repo
-
-HF_REPO_ID = os.environ.get("ANDRY_HF_REPO", "AndreaGemignani/ANDRY-V3B-SkinScanner")
+from huggingface_hub import HfApi, login, create_repo, whoami
 
 BACKUP_ROOT = Path(
     os.environ.get(
@@ -36,9 +34,11 @@ missing = [str(src) for src, _ in FILES if not src.exists()]
 if missing:
     raise FileNotFoundError("Missing canonical files:\n- " + "\n- ".join(missing))
 
-# Prefer HF_TOKEN from Colab Secrets / environment. Otherwise login() prompts.
 token = os.environ.get("HF_TOKEN")
 login(token=token) if token else login()
+
+hf_user = whoami()["name"]
+HF_REPO_ID = os.environ.get("ANDRY_HF_REPO", f"{hf_user}/ANDRY-V3B-SkinScanner")
 
 create_repo(HF_REPO_ID, repo_type="model", exist_ok=True, private=False)
 api = HfApi()

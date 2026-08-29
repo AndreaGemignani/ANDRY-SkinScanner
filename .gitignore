@@ -1,0 +1,32 @@
+# Raw datasets / medical image archives
+*.zip
+*.7z
+*.tar
+*.tar.gz
+ISIC2019training/
+PAD-UFES-20(smartphone)/
+validation/*.zip
+
+# Model weights and large arrays: publish via Hugging Face Hub, not GitHub
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.npy
+*.npz
+
+# Python / notebooks
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Local environments / caches
+.venv/
+venv/
+.env
+cache/
+.huggingface/
+
+# OS
+.DS_Store
+Thumbs.db

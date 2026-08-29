@@ -24,8 +24,32 @@ __pycache__/
 .venv/
 venv/
 .env
+.env.*
 cache/
 .huggingface/
+
+# Credentials / secrets / private keys
+credentials*.json
+credential*.json
+secrets*.json
+secret*.json
+token*.json
+service-account*.json
+service_account*.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+.netrc
+.pypirc
+.npmrc
+
+# Local auth/config files
+rclone.conf
+config/rclone.conf
+wandb/
 
 # OS
 .DS_Store

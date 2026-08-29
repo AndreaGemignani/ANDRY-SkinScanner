@@ -1,8 +1,9 @@
 """Upload the canonical ANDRY V3B checkpoint and provenance files to Hugging Face Hub.
 
 Run from Colab after mounting Google Drive and authenticating with a WRITE token.
-The script creates/uses a model repo and uploads the canonical final checkpoint plus
-small provenance/metrics files. It does not upload raw datasets.
+By default the script creates a PRIVATE staging model repository. Make it public
+only after the MedSigLIP / HAI-DEF distribution requirements are fully satisfied.
+Raw datasets are never uploaded.
 """
 
 from pathlib import Path
@@ -39,8 +40,9 @@ login(token=token) if token else login()
 
 hf_user = whoami()["name"]
 HF_REPO_ID = os.environ.get("ANDRY_HF_REPO", f"{hf_user}/ANDRY-V3B-SkinScanner")
+HF_PRIVATE = os.environ.get("ANDRY_HF_PRIVATE", "1") != "0"
 
-create_repo(HF_REPO_ID, repo_type="model", exist_ok=True, private=False)
+create_repo(HF_REPO_ID, repo_type="model", exist_ok=True, private=HF_PRIVATE)
 api = HfApi()
 
 for src, remote_path in FILES:
@@ -55,3 +57,4 @@ for src, remote_path in FILES:
 
 print("\nUpload complete:")
 print(f"https://huggingface.co/{HF_REPO_ID}")
+print("Repository privacy:", "PRIVATE staging" if HF_PRIVATE else "PUBLIC")

@@ -281,9 +281,10 @@ def evaluate_model(
     batch_size: int,
     num_workers: int,
     tta_mode: str = "none",
+    skip_base_preprocess: bool = False,
 ) -> Tuple[Dict, pd.DataFrame]:
     model.set_eval_mode()
-    tf = DermoscopicTransform(img_cfg, is_train=False)
+    tf = DermoscopicTransform(img_cfg, is_train=False, skip_base_preprocess=skip_base_preprocess)
     ds = DermoscopyDataset(val_df, transform=tf, tta_mode=tta_mode)
     # Reduce batch size for multi-view TTA to avoid VRAM spikes
     n_views = {"none": 1, "d4_4": 4, "d4_8": 8, "d4_4_multiscale": 6}[tta_mode]
@@ -518,10 +519,27 @@ def run_training(args):
             os.path.join(run_dir, "run_config.json"),
         )
 
-    train_tf = DermoscopicTransform(cfg.image, is_train=True)
+    skip_base = bool(args.prebaked_cache)
+    if skip_base:
+        rep_path = os.path.join(os.path.dirname(os.path.abspath(args.images_dir)), "fast_dataset_report.json")
+        if os.path.isfile(rep_path):
+            with open(rep_path, "r", encoding="utf-8") as rf:
+                rep = json.load(rf)
+            assert bool(rep.get("prebaked_border_crop", False)) == bool(cfg.image.enable_border_crop), \
+                f"Prebaked cache border_crop mismatch: cache={rep.get('prebaked_border_crop')} vs cfg={cfg.image.enable_border_crop}"
+            assert abs(float(rep.get("prebaked_color_constancy_alpha", 0.0)) - float(cfg.image.color_constancy_alpha)) < 1e-6, \
+                f"Prebaked cache cc_alpha mismatch: cache={rep.get('prebaked_color_constancy_alpha')} vs cfg={cfg.image.color_constancy_alpha}"
+            if is_main:
+                print(
+                    f"Verified prebaked fast cache ({rep.get('max_short_side')}px, "
+                    f"border_crop={rep.get('prebaked_border_crop')}, cc_alpha={rep.get('prebaked_color_constancy_alpha')}) -> skipping redundant CPU base preprocessing!"
+                )
+
+    train_tf = DermoscopicTransform(cfg.image, is_train=True, skip_base_preprocess=skip_base)
     train_ds = DermoscopyDataset(train_df, transform=train_tf, tta_mode=None)
     sample_weights = build_center_sample_weights(train_df, cfg.train.center_balance_mode)
     use_amp = device.type == "cuda" and autocast_dtype in (torch.float16, torch.bfloat16)
+    heartbeat_path = os.path.join(run_dir, "live_heartbeat.json")
 
     for epoch in range(start_epoch, cfg.train.epochs + 1):
         t_ep = time.perf_counter()
@@ -602,12 +620,34 @@ def run_training(args):
             bin_sum += float(losses["binary_loss"].item()) * bs
             rank_sum += float(losses["rank_loss"].item()) * bs
 
-            if is_main and (step == 1 or step % 200 == 0 or step == len(train_loader)):
+            if is_main and (step == 1 or step % 100 == 0 or step == len(train_loader)):
                 el = time.perf_counter() - t_ep
+                ips = (seen * world_size) / max(el, 1e-3)
+                rem_steps = max(0, len(train_loader) - step)
+                eta_ep = (el / max(step, 1)) * rem_steps
+                peak_gb = (torch.cuda.max_memory_allocated(device) / (1024 ** 3)) if device.type == "cuda" else 0.0
                 print(
                     f"Ep {epoch}/{cfg.train.epochs} step {step:4d}/{len(train_loader)} | "
-                    f"{(seen * world_size) / max(el, 1e-3):.1f} img/s | "
-                    f"loss={loss_sum/seen:.4f} (aux={aux_sum/seen:.4f} bin={bin_sum/seen:.4f} rank={rank_sum/seen:.4f})"
+                    f"{ips:.1f} img/s | ETA_ep={eta_ep/60:.1f}m | VRAM={peak_gb:.1f}GB | "
+                    f"loss={loss_sum/seen:.4f} (aux={aux_sum/seen:.4f} bin={bin_sum/seen:.4f} rank={rank_sum/seen:.4f})",
+                    flush=True,
+                )
+                save_atomic_json(
+                    {
+                        "epoch": epoch,
+                        "total_epochs": cfg.train.epochs,
+                        "step": step,
+                        "total_steps": len(train_loader),
+                        "img_per_sec": round(ips, 2),
+                        "eta_epoch_min": round(eta_ep / 60.0, 2),
+                        "peak_gpu_gb": round(peak_gb, 2),
+                        "loss": round(loss_sum / seen, 5),
+                        "aux_loss": round(aux_sum / seen, 5),
+                        "bin_loss": round(bin_sum / seen, 5),
+                        "rank_loss": round(rank_sum / seen, 5),
+                        "elapsed_epoch_sec": round(el, 1),
+                    },
+                    heartbeat_path,
                 )
 
         if is_ddp:
@@ -630,7 +670,8 @@ def run_training(args):
                 ema.apply_to(model)
             val_m, val_pred_df = evaluate_model(
                 model, val_df, cfg.image, cfg.loss, device, autocast_dtype,
-                batch_size=cfg.train.micro_batch_size * 2, num_workers=cfg.train.num_workers, tta_mode="none"
+                batch_size=cfg.train.micro_batch_size * 2, num_workers=cfg.train.num_workers,
+                tta_mode="none", skip_base_preprocess=skip_base,
             )
             if ema is not None:
                 ema.restore(model)
@@ -706,7 +747,7 @@ def run_training(args):
             tta_m, tta_pred_df = evaluate_model(
                 model, val_df, cfg.image, cfg.loss, device, autocast_dtype,
                 batch_size=cfg.train.micro_batch_size * 2, num_workers=cfg.train.num_workers,
-                tta_mode=cfg.image.eval_tta_mode,
+                tta_mode=cfg.image.eval_tta_mode, skip_base_preprocess=skip_base,
             )
             tta_pred_df.to_csv(os.path.join(run_dir, f"best_val_predictions_{cfg.image.eval_tta_mode}.csv"), index=False)
             save_atomic_json(tta_m, os.path.join(run_dir, f"best_val_metrics_{cfg.image.eval_tta_mode}.json"))
@@ -726,7 +767,7 @@ def run_training(args):
             if not args.no_visual_audit and model.spatial_pooler is not None:
                 try:
                     cases_df = select_visual_audit_cases(tta_pred_df, per_class=10, prob_col="p_fused")
-                    eval_tf = DermoscopicTransform(cfg.image, is_train=False)
+                    eval_tf = DermoscopicTransform(cfg.image, is_train=False, skip_base_preprocess=skip_base)
                     attn_map_by_id: Dict[str, np.ndarray] = {}
                     model.set_eval_mode()
                     with torch.no_grad():
@@ -835,6 +876,8 @@ def parse_args():
     p.add_argument("--within-center-rank", action="store_true")
     p.add_argument("--ledger-path", default=None)
     p.add_argument("--no-visual-audit", action="store_true")
+    p.add_argument("--prebaked-cache", action="store_true",
+                   help="Skip border-crop & Shades-of-Gray at runtime when verified pre-baked in fast cache")
     return p.parse_args()
 
 

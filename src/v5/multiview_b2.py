@@ -94,6 +94,7 @@ def extract_multiview_features(
     num_workers: int = 4,
     precision: str = "auto",
     include_locked_f5: bool = False,
+    prebaked_cache: bool = False,
 ) -> Dict[str, Any]:
     """
     Extracts 6-view native high-res Stage-1 features for the specified split subset.
@@ -110,6 +111,16 @@ def extract_multiview_features(
     raw_cfg = ckpt["config"]
     img_cfg = ImagePipelineConfig(**raw_cfg["image"])
     mdl_cfg = ModelConfig(**raw_cfg["model"])
+
+    if prebaked_cache:
+        rep_path = os.path.join(os.path.dirname(os.path.abspath(images_dir)), "fast_dataset_report.json")
+        if os.path.isfile(rep_path):
+            with open(rep_path, "r", encoding="utf-8") as rf:
+                rep = json.load(rf)
+            assert bool(rep.get("prebaked_border_crop", False)) == bool(img_cfg.enable_border_crop), \
+                f"Prebaked cache border_crop mismatch: cache={rep.get('prebaked_border_crop')} vs cfg={img_cfg.enable_border_crop}"
+            assert abs(float(rep.get("prebaked_color_constancy_alpha", 0.0)) - float(img_cfg.color_constancy_alpha)) < 1e-6, \
+                f"Prebaked cache cc_alpha mismatch: cache={rep.get('prebaked_color_constancy_alpha')} vs cfg={img_cfg.color_constancy_alpha}"
 
     df_all = pd.read_csv(splits_csv)
     assert len(df_all) == 25331, f"Expected 25,331 ISIC2019 rows, got {len(df_all)}"
@@ -135,7 +146,7 @@ def extract_multiview_features(
     model.load_trainable_state_dict(ckpt["trainable_state_dict"])
     model.set_eval_mode()
 
-    tf = DermoscopicTransform(img_cfg, is_train=False)
+    tf = DermoscopicTransform(img_cfg, is_train=False, skip_base_preprocess=prebaked_cache)
     ds = MultiViewExtractDataset(df_sub, transform=tf)
     loader = DataLoader(
         ds,
@@ -618,6 +629,7 @@ def main():
     pe.add_argument("--num-workers", type=int, default=4)
     pe.add_argument("--precision", default="auto", choices=["auto", "bf16", "fp16", "fp32"])
     pe.add_argument("--include-locked-f5", action="store_true")
+    pe.add_argument("--prebaked-cache", action="store_true")
 
     pt = sub.add_parser("train", help="Train GatedMultiViewAggregator on cached 6-view features")
     pt.add_argument("--features-npz", required=True)
@@ -655,6 +667,7 @@ def main():
             num_workers=args.num_workers,
             precision=args.precision,
             include_locked_f5=args.include_locked_f5,
+            prebaked_cache=args.prebaked_cache,
         )
     elif args.cmd == "train":
         train_multiview_b2(

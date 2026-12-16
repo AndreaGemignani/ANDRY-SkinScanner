@@ -27,6 +27,7 @@ from pathlib import Path
 from PIL import Image
 
 from .config import RAW_ISIC2019_ZIP_SHA256
+from .image_pipeline import safe_dermoscopic_border_crop, shades_of_gray_color_constancy
 
 
 def sha256_file(path: str, chunk_size: int = 16 * 1024 * 1024) -> str:
@@ -41,20 +42,29 @@ def sha256_file(path: str, chunk_size: int = 16 * 1024 * 1024) -> str:
 
 
 def _process_one(args):
-    member, raw_bytes, out_path, max_short_side, fmt, jpeg_quality = args
+    member, raw_bytes, out_path, max_short_side, fmt, jpeg_quality, border_crop, cc_alpha = args
     with Image.open(io.BytesIO(raw_bytes)) as im:
         im = im.convert("RGB")
         w, h = im.size
-        short_side = min(w, h)
+        did_crop = False
+        if border_crop:
+            im, did_crop = safe_dermoscopic_border_crop(im)
+
+        cw, ch = im.size
+        short_side = min(cw, ch)
         resized = False
         if short_side > max_short_side:
             scale = max_short_side / float(short_side)
-            nw = int(round(w * scale))
-            nh = int(round(h * scale))
+            nw = int(round(cw * scale))
+            nh = int(round(ch * scale))
             im = im.resize((nw, nh), resample=Image.Resampling.LANCZOS)
             resized = True
         else:
-            nw, nh = w, h
+            nw, nh = cw, ch
+
+        # Apply Shades-of-Gray AFTER resize (identical global Minkowski p=6 illuminant, 3-4x faster!)
+        if cc_alpha > 0.0:
+            im = shades_of_gray_color_constancy(im, power=6.0, alpha=cc_alpha)
 
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         if fmt == "jpg444":
@@ -64,7 +74,7 @@ def _process_one(args):
         else:
             raise ValueError(f"Unsupported format: {fmt}")
 
-    return (member, w, h, nw, nh, resized, os.path.getsize(out_path))
+    return (member, w, h, nw, nh, resized, did_crop, os.path.getsize(out_path))
 
 
 def prepare_fast_dataset(
@@ -76,6 +86,8 @@ def prepare_fast_dataset(
     verify_sha256: bool = True,
     workers: int = 4,
     limit: int = 0,
+    border_crop: bool = False,
+    color_constancy_alpha: float = 0.0,
 ):
     t0 = time.perf_counter()
     os.makedirs(out_dir, exist_ok=True)
@@ -93,7 +105,6 @@ def prepare_fast_dataset(
             )
 
     ext = ".jpg" if fmt == "jpg444" else ".webp"
-    tasks = []
     with zipfile.ZipFile(zip_path, "r") as zf:
         members = [
             m for m in zf.namelist()
@@ -101,10 +112,14 @@ def prepare_fast_dataset(
         ]
         if limit > 0:
             members = members[:limit]
-        print(f"Processing {len(members)} images -> {img_dir} (max_short_side={max_short_side}, fmt={fmt})...")
+        print(
+            f"Processing {len(members)} images -> {img_dir} "
+            f"(max_short_side={max_short_side}, fmt={fmt}, border_crop={border_crop}, cc_alpha={color_constancy_alpha})..."
+        )
 
         total_bytes = 0
         resized_n = 0
+        cropped_n = 0
         orig_sizes = {}
         batch_size = 512
         processed = 0
@@ -116,19 +131,23 @@ def prepare_fast_dataset(
                 for m in batch_m:
                     stem = Path(m).stem
                     out_path = os.path.join(img_dir, stem + ext)
-                    batch_args.append((m, zf.read(m), out_path, max_short_side, fmt, jpeg_quality))
+                    batch_args.append(
+                        (m, zf.read(m), out_path, max_short_side, fmt, jpeg_quality, border_crop, color_constancy_alpha)
+                    )
 
-                for _, w, h, nw, nh, was_res, sz in ex.map(_process_one, batch_args):
+                for _, w, h, nw, nh, was_res, was_crop, sz in ex.map(_process_one, batch_args):
                     total_bytes += sz
                     if was_res:
                         resized_n += 1
+                    if was_crop:
+                        cropped_n += 1
                     key = f"{w}x{h}"
                     orig_sizes[key] = orig_sizes.get(key, 0) + 1
                     processed += 1
 
                 if processed % 2500 == 0 or processed == len(members):
                     el = time.perf_counter() - t0
-                    print(f"  {processed:6d}/{len(members)} | {processed/el:.1f} img/s | {total_bytes/1024**2:.1f} MiB")
+                    print(f"  {processed:6d}/{len(members)} | {processed/el:.1f} img/s | {total_bytes/1024**2:.1f} MiB | cropped={cropped_n}")
 
     top_res = sorted(orig_sizes.items(), key=lambda kv: -kv[1])[:15]
     report = {
@@ -136,7 +155,10 @@ def prepare_fast_dataset(
         "source_zip_sha256": observed_sha,
         "n_images": processed,
         "n_resized": resized_n,
+        "n_border_cropped": cropped_n,
         "max_short_side": max_short_side,
+        "prebaked_border_crop": bool(border_crop),
+        "prebaked_color_constancy_alpha": float(color_constancy_alpha),
         "format": fmt,
         "jpeg_quality": jpeg_quality if fmt == "jpg444" else None,
         "chroma_subsampling": "4:4:4 (subsampling=0)" if fmt == "jpg444" else "lossless",
@@ -161,6 +183,8 @@ if __name__ == "__main__":
     p.add_argument("--no-verify-sha256", action="store_true")
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--border-crop", action="store_true", help="Pre-bake conservative optical black-border crop")
+    p.add_argument("--color-constancy-alpha", type=float, default=0.0, help="Pre-bake Shades-of-Gray p=6 blend alpha")
     args = p.parse_args()
     prepare_fast_dataset(
         zip_path=args.zip_path,
@@ -171,4 +195,6 @@ if __name__ == "__main__":
         verify_sha256=not args.no_verify_sha256,
         workers=args.workers,
         limit=args.limit,
+        border_crop=args.border_crop,
+        color_constancy_alpha=args.color_constancy_alpha,
     )

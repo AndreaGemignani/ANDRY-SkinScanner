@@ -1,0 +1,229 @@
+"""
+ANDRY / SkinScanner V5 — Safety-Aligned Multi-Task & MEL-Ranking Loss (Strict FP32).
+
+Design grounded in Step 01-02 empirical findings:
+1. Primary 8-class Logit-Adjusted Cross-Entropy (Menon et al., ICLR 2021):
+   Adds `tau * log(class_priors)` during training only, balancing gradients for rare
+   classes (SCC, AKIEC, DF, VASC) while keeping inference `softmax(aux_logits)`
+   directly calibrated to true empirical priors (no heuristic post-hoc `q / w`).
+2. Auxiliary Binary Suspicious BCE for dual-head stability and V3B comparability.
+3. Pairwise MEL-vs-Lower-Risk Softplus Ranking Loss on the fused suspicious logit:
+   Directly targets the 71.25% of `(1 - AUC)` caused by melanoma vs {NV, BKL, DF, VASC},
+   strictly excluding BCC/AKIEC/SCC from the negative pool.
+"""
+
+from typing import Dict, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .config import (
+    CENTER_ORDER,
+    CLASS_ORDER,
+    DANGER_INDICES,
+    LOWER_INDICES,
+    MEL_INDEX,
+    CLASS_TO_INDEX,
+    LossConfig,
+)
+
+CLIP_EPS = 1e-7
+
+
+def compute_class_priors(class_indices: np.ndarray, num_classes: int = len(CLASS_ORDER)) -> torch.Tensor:
+    counts = np.bincount(np.asarray(class_indices, dtype=np.int64), minlength=num_classes).astype(np.float64)
+    if (counts <= 0).any():
+        raise RuntimeError(f"All {num_classes} classes must be present in training fold; got {counts}")
+    priors = counts / counts.sum()
+    return torch.tensor(priors, dtype=torch.float32)
+
+
+def compute_center_prior_deltas(
+    y_suspicious: np.ndarray,
+    center_indices: np.ndarray,
+    num_centers: int = len(CENTER_ORDER),
+) -> torch.Tensor:
+    """
+    Computes training-only per-center binary suspicious log-odds offset relative to
+    the global training prevalence:
+      delta[c] = logit(P_train(Pos | center=c)) - logit(P_train(Pos))
+    Adding `tau * delta[c]` inside training CE/BCE cancels the hospital base-rate
+    shortcut (e.g. BCN 55.1% Pos vs VIDIR 19.5% Pos vs MSK 19.0% Pos) without needing
+    any hospital metadata at inference time!
+    """
+    y = np.asarray(y_suspicious, dtype=np.float64)
+    c_idx = np.asarray(center_indices, dtype=np.int64)
+    p_glob = float(np.clip(y.mean(), 0.01, 0.99))
+    logit_glob = float(np.log(p_glob / (1.0 - p_glob)))
+    deltas = np.zeros(num_centers, dtype=np.float32)
+    for c in range(num_centers):
+        m = c_idx == c
+        if m.any():
+            pc = float(np.clip(y[m].mean(), 0.01, 0.99))
+            deltas[c] = float(np.log(pc / (1.0 - pc)) - logit_glob)
+    return torch.tensor(deltas, dtype=torch.float32)
+
+
+def aux_logits_to_suspicious_logit(aux_logits: torch.Tensor) -> torch.Tensor:
+    """
+    Exact log-odds of `P(suspicious) = sum_{c in DANGER} P(c)` from 8-class logits:
+      logit(P(D)) = logsumexp(aux_logits[:, DANGER]) - logsumexp(aux_logits[:, LOWER])
+    Numerically exact, smooth, and avoids probability clipping underflow!
+    """
+    z_danger = torch.logsumexp(aux_logits[:, list(DANGER_INDICES)], dim=-1)
+    z_lower = torch.logsumexp(aux_logits[:, list(LOWER_INDICES)], dim=-1)
+    return z_danger - z_lower
+
+
+def fused_suspicious_logit(
+    binary_logit: torch.Tensor,
+    aux_logits: torch.Tensor,
+    aux_alpha: float = 0.50,
+) -> torch.Tensor:
+    """Smooth fused suspicious log-odds combining binary head and 8-class head."""
+    z_aux = aux_logits_to_suspicious_logit(aux_logits)
+    return (1.0 - float(aux_alpha)) * binary_logit + float(aux_alpha) * z_aux
+
+
+class ANDRYV5Loss(nn.Module):
+    """
+    Safety-aligned V5 multi-task loss computed strictly in FP32:
+      L = w_aux * CE_LogitAdjusted(aux_logits [+ site_sign * tau_site * delta_c], y_class)
+        + w_bin * BCE(binary_logit [+ tau_site * delta_c], y_suspicious)
+        + w_rank * PairwiseSoftplus(z_fused[lower] - z_fused[MEL] + margin)
+    Supports both global and within-center MEL ranking so hospital/dermoscope cues
+    cannot reduce the ranking loss.
+    """
+
+    def __init__(
+        self,
+        cfg: LossConfig,
+        class_priors: torch.Tensor,
+        center_prior_deltas: Optional[torch.Tensor] = None,
+    ):
+        super().__init__()
+        self.cfg = cfg
+        log_priors = torch.log(torch.clamp(class_priors.float(), min=1e-12))
+        self.register_buffer("log_priors", log_priors)
+        self.register_buffer("lower_indices", torch.tensor(list(LOWER_INDICES), dtype=torch.long))
+        if center_prior_deltas is None:
+            center_prior_deltas = torch.zeros(len(CENTER_ORDER), dtype=torch.float32)
+        self.register_buffer("center_prior_deltas", center_prior_deltas.float())
+        # +0.5 on DANGER classes, -0.5 on LOWER classes -> exact delta shift on danger-vs-lower log-odds
+        sign_vec = torch.full((len(CLASS_ORDER),), -0.5, dtype=torch.float32)
+        for idx in DANGER_INDICES:
+            sign_vec[idx] = 0.5
+        self.register_buffer("danger_sign_vec", sign_vec)
+        self.bkl_idx = CLASS_TO_INDEX["BKL"]
+        self.df_idx = CLASS_TO_INDEX["DF"]
+
+    def _mel_pairwise_ranking_loss(
+        self,
+        z_score: torch.Tensor,
+        y_class: torch.Tensor,
+        center_index: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, int]:
+        mel_mask = y_class == MEL_INDEX
+        low_mask = (
+            (y_class == LOWER_INDICES[0])
+            | (y_class == LOWER_INDICES[1])
+            | (y_class == LOWER_INDICES[2])
+            | (y_class == LOWER_INDICES[3])
+        )
+        n_mel = int(mel_mask.sum().item())
+        n_low = int(low_mask.sum().item())
+        if n_mel == 0 or n_low == 0:
+            return z_score.sum() * 0.0, 0
+
+        z_mel = z_score[mel_mask]  # (P,)
+        z_low = z_score[low_mask]  # (N,)
+        # Pairwise diff: z_neg - z_mel -> shape (P, N); we want z_mel > z_neg
+        diff = z_low.unsqueeze(0) - z_mel.unsqueeze(1) + float(self.cfg.mel_rank_margin)
+        pair_loss = F.softplus(diff)
+
+        w_neg = torch.ones_like(z_low)
+        if self.cfg.mel_bkl_pair_weight != 1.0:
+            low_cls = y_class[low_mask]
+            hard_neg = (low_cls == self.bkl_idx) | (low_cls == self.df_idx)
+            w_neg = torch.where(hard_neg, w_neg * float(self.cfg.mel_bkl_pair_weight), w_neg)
+        w_mat = w_neg.unsqueeze(0).expand_as(pair_loss)
+        global_loss = (pair_loss * w_mat).sum() / torch.clamp(w_mat.sum(), min=1.0)
+
+        if self.cfg.within_center_mel_rank and center_index is not None:
+            c_mel = center_index[mel_mask]
+            c_low = center_index[low_mask]
+            same_c = (c_mel.unsqueeze(1) == c_low.unsqueeze(0)) & (c_mel.unsqueeze(1) >= 0)
+            if bool(same_c.any().item()):
+                w_same = w_mat * same_c.float()
+                within_loss = (pair_loss * w_same).sum() / torch.clamp(w_same.sum(), min=1.0)
+                mix = float(np.clip(self.cfg.within_center_rank_mix, 0.0, 1.0))
+                loss = mix * within_loss + (1.0 - mix) * global_loss
+                return loss, int(same_c.sum().item())
+
+        return global_loss, n_mel * n_low
+
+    def forward(
+        self,
+        binary_logit: torch.Tensor,
+        aux_logits: torch.Tensor,
+        y_suspicious: torch.Tensor,
+        y_class: torch.Tensor,
+        center_index: Optional[torch.Tensor] = None,
+    ) -> Dict[str, torch.Tensor]:
+        device_type = binary_logit.device.type if binary_logit.device.type in ("cuda", "cpu") else "cpu"
+        with torch.autocast(device_type=device_type, enabled=False):
+            b_logit = binary_logit.float()
+            a_logits = aux_logits.float()
+            yb = y_suspicious.float()
+            yc = y_class.long()
+
+            # Optional training-only Center-Conditional Logit Adjustment (CCLA)
+            site_delta = None
+            if self.cfg.site_prior_tau > 0.0 and center_index is not None:
+                c_idx = center_index.long()
+                valid_c = (c_idx >= 0) & (c_idx < self.center_prior_deltas.shape[0])
+                safe_c = torch.where(valid_c, c_idx, torch.zeros_like(c_idx))
+                raw_delta = self.center_prior_deltas[safe_c]
+                site_delta = torch.where(valid_c, raw_delta, torch.zeros_like(raw_delta)) * float(self.cfg.site_prior_tau)
+
+            # 1. Primary 8-class Logit-Adjusted Cross-Entropy (+ optional CCLA danger-vs-lower offset)
+            if self.cfg.use_logit_adjustment and self.cfg.logit_adjust_tau > 0.0:
+                adj_logits = a_logits + float(self.cfg.logit_adjust_tau) * self.log_priors.unsqueeze(0)
+            else:
+                adj_logits = a_logits
+
+            if site_delta is not None:
+                adj_logits = adj_logits + site_delta.unsqueeze(1) * self.danger_sign_vec.unsqueeze(0)
+
+            aux_loss = F.cross_entropy(
+                adj_logits,
+                yc,
+                label_smoothing=float(self.cfg.label_smoothing),
+            )
+
+            # 2. Binary suspicious BCE (+ optional CCLA offset)
+            b_logit_for_bce = b_logit + site_delta if site_delta is not None else b_logit
+            bin_loss = F.binary_cross_entropy_with_logits(b_logit_for_bce, yb)
+
+            # 3. MEL-vs-Lower pairwise ranking loss on UNSHIFTED (center-debiased) fused suspicious logit
+            z_fused = fused_suspicious_logit(b_logit, a_logits, aux_alpha=self.cfg.inference_aux_fusion_alpha)
+            if self.cfg.mel_rank_weight > 0.0:
+                rank_loss, n_pairs = self._mel_pairwise_ranking_loss(z_fused, yc, center_index=center_index)
+            else:
+                rank_loss, n_pairs = b_logit.sum() * 0.0, 0
+
+            total_loss = (
+                float(self.cfg.aux_loss_weight) * aux_loss
+                + float(self.cfg.binary_loss_weight) * bin_loss
+                + float(self.cfg.mel_rank_weight) * rank_loss
+            )
+
+        return {
+            "loss": total_loss,
+            "aux_loss": aux_loss.detach(),
+            "binary_loss": bin_loss.detach(),
+            "rank_loss": rank_loss.detach(),
+            "n_mel_pairs": n_pairs,
+        }

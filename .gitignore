@@ -14,6 +14,7 @@ validation/*.zip
 *.safetensors
 *.npy
 *.npz
+!splits/v5_clean_splits/*.npz
 
 # Python / notebooks
 __pycache__/

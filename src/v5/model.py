@@ -20,12 +20,14 @@ Key architectural fixes over V3B (verified from Stage 11/12/13 code audit):
 """
 
 import copy
+import functools
 import math
 from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint as torch_ckpt
 
 from .config import CLASS_ORDER, ModelConfig, TrainConfig
 
@@ -175,8 +177,20 @@ class ANDRYV5Model(nn.Module):
                         p.requires_grad = True
                     self.unfrozen_pooler_modules.append(mod)
 
-        if cfg.gradient_checkpointing and hasattr(self.vision, "gradient_checkpointing_enable"):
-            self.vision.gradient_checkpointing_enable()
+        self._encoder_module = getattr(self.vision, "encoder", None)
+        if cfg.gradient_checkpointing:
+            if hasattr(vision_backbone, "gradient_checkpointing_enable"):
+                try:
+                    vision_backbone.gradient_checkpointing_enable(
+                        gradient_checkpointing_kwargs={"use_reentrant": False}
+                    )
+                except TypeError:
+                    vision_backbone.gradient_checkpointing_enable()
+            if self._encoder_module is not None:
+                self._encoder_module.gradient_checkpointing = True
+                self._encoder_module._gradient_checkpointing_func = functools.partial(
+                    torch_ckpt.checkpoint, use_reentrant=False
+                )
 
         # 5. Spatial pooler + dual SafetyHead (always FP32)
         if cfg.pool_mode == "map_gated_spatial":
@@ -222,6 +236,10 @@ class ANDRYV5Model(nn.Module):
     def set_train_mode(self):
         """Keeps frozen prefix in eval() while activating train() on all trainable modules."""
         self.vision.eval()
+        if self.cfg.gradient_checkpointing and self._encoder_module is not None:
+            # Direct attribute assignment enables encoder gradient checkpointing without
+            # recursing .train(True) into frozen prefix dropouts/norms.
+            self._encoder_module.training = True
         n_layers = len(self.layers)
         prefix_end = n_layers - self.cfg.last_n_blocks
         if self.cfg.lora_rank > 0:
@@ -294,13 +312,19 @@ class ANDRYV5Model(nn.Module):
             if self.spatial_pooler is not None
             else 0
         )
+        lora_tr = sum(
+            p.numel()
+            for n, p in self.named_parameters()
+            if p.requires_grad and (".lora_A" in n or ".lora_B" in n)
+        )
         return {
             "total_params": int(total),
             "trainable_params": int(trainable),
             "trainable_pooler_params": int(pooler_tr),
             "trainable_spatial_pooler_params": int(sp_tr),
             "trainable_safety_head_params": int(head_tr),
-            "trainable_encoder_params": int(trainable - pooler_tr - head_tr - sp_tr),
+            "trainable_lora_params": int(lora_tr),
+            "trainable_encoder_params": int(trainable - pooler_tr - head_tr - sp_tr - lora_tr),
         }
 
 
@@ -317,6 +341,7 @@ def build_v5_optimizer_param_groups(model: ANDRYV5Model, train_cfg: TrainConfig)
     """
     Constructs AdamW parameter groups with:
       - Layerwise LR Decay (LLRD) across encoder layers (depth d=0 at top block)
+      - Dedicated lora_lr for frozen-prefix LoRA adapters
       - Dedicated pooler_lr for vision.post_layernorm + vision.head
       - Dedicated head_lr for spatial_pooler + safety_head
       - Zero weight decay on all 1D / bias / LayerNorm / probe parameters
@@ -336,6 +361,8 @@ def build_v5_optimizer_param_groups(model: ANDRYV5Model, train_cfg: TrainConfig)
             add(train_cfg.head_lr, wd, "head", p)
         elif name.startswith("vision.head.") or name.startswith("vision.post_layernorm."):
             add(train_cfg.pooler_lr, wd, "vision_pooler", p)
+        elif ".lora_A" in name or ".lora_B" in name:
+            add(train_cfg.lora_lr, wd, "lora_prefix", p)
         elif ".layers." in name:
             # Extract layer index after ".layers."
             after = name.split(".layers.", 1)[1]

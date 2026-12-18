@@ -44,7 +44,7 @@ from .config import (
     TrainConfig,
     V5ExperimentConfig,
 )
-from .image_pipeline import DermoscopicTransform, aspect_preserving_square
+from .image_pipeline import DermoscopicTransform, aspect_preserving_square, get_tta_view_weights
 from .losses import ANDRYV5Loss, compute_center_prior_deltas, compute_class_priors, fused_suspicious_logit
 from .metrics_and_calibration import evaluate_predictions_df, v5_selection_key
 from .model import ANDRYV5Model, ModelEMA, build_v5_optimizer_param_groups
@@ -286,8 +286,11 @@ def evaluate_model(
     model.set_eval_mode()
     tf = DermoscopicTransform(img_cfg, is_train=False, skip_base_preprocess=skip_base_preprocess)
     ds = DermoscopyDataset(val_df, transform=tf, tta_mode=tta_mode)
+    view_weights = get_tta_view_weights(tta_mode)
+    n_views = len(view_weights)
+    w_t = torch.tensor(view_weights, dtype=torch.float32, device=device)
+    w_t = w_t / torch.clamp(w_t.sum(), min=1e-8)
     # Reduce batch size for multi-view TTA to avoid VRAM spikes
-    n_views = {"none": 1, "d4_4": 4, "d4_8": 8, "d4_4_multiscale": 6}[tta_mode]
     eff_bs = max(1, batch_size // max(1, min(n_views, 4)))
     loader = DataLoader(
         ds,
@@ -311,9 +314,9 @@ def evaluate_model(
         with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=use_amp):
             out = model(x_flat)
 
-        # Average logits across TTA views in strict FP32
-        b_log = out["binary_logit"].float().view(B, V).mean(dim=1).cpu().numpy()
-        a_log = out["aux_logits"].float().view(B, V, len(CLASS_ORDER)).mean(dim=1).cpu().numpy()
+        # Weighted logit aggregation across TTA views in strict FP32
+        b_log = (out["binary_logit"].float().view(B, V) * w_t.view(1, V)).sum(dim=1).cpu().numpy()
+        a_log = (out["aux_logits"].float().view(B, V, len(CLASS_ORDER)) * w_t.view(1, V, 1)).sum(dim=1).cpu().numpy()
         all_bin_logits[row_idx] = b_log
         all_aux_logits[row_idx] = a_log
 
@@ -759,6 +762,9 @@ def run_training(args):
                 prob_col="p_fused",
                 logit_col="z_fused",
                 split_integrity=integrity,
+                fixed_platt_a=args.fixed_platt_a,
+                fixed_platt_b=args.fixed_platt_b,
+                fixed_thr98=args.fixed_thr98,
             )
             save_atomic_json(ver_report, os.path.join(run_dir, "verification_report.json"))
 
@@ -817,11 +823,13 @@ def run_training(args):
             cal_m = ver_report["calibrated_metrics"]
             sc_m = ver_report["center_shortcut_diagnostics"]
             print(
-                f"TempCal (T={ver_report['temperature']['value']:.3f}): "
+                f"TempCal ({ver_report['temperature']['mode']} T={ver_report['temperature']['value']:.3f}): "
                 f"Brier={cal_m['brier']:.5f} | NLL={cal_m['log_loss']:.5f} | ECE={cal_m['ece_15_bins']:.4f} | "
                 f"BCN/VIDIR NV ratio={sc_m.get('bcn_vidir_nv_median_ratio', float('nan')):.2f}x"
             )
             print("Hard Gates:", json.dumps(ver_report["hard_gates"]))
+            if "locked_threshold_audit" in ver_report:
+                print("Locked Threshold Audit:", json.dumps(ver_report["locked_threshold_audit"], indent=2))
             print("Subgroups:", json.dumps(tta_m.get("subgroups", {}), indent=2))
             print("=" * 78)
         elif args.mode == "final_source":
@@ -868,7 +876,11 @@ def parse_args():
     p.add_argument("--micro-batch", type=int, default=None)
     p.add_argument("--grad-accum", type=int, default=None)
     p.add_argument("--seed", type=int, default=None)
-    p.add_argument("--tta-mode", default=None, choices=["none", "d4_4", "d4_8", "d4_4_multiscale"])
+    p.add_argument(
+        "--tta-mode",
+        default=None,
+        choices=["none", "d4_4", "d4_8", "d4_4_multiscale", "d4_4_ms8020", "d4_8_ms8020"],
+    )
     p.add_argument("--num-workers", type=int, default=None)
     p.add_argument("--color-constancy-alpha", type=float, default=None)
     p.add_argument("--pool-mode", default=None, choices=["map_gated_spatial", "map_only"])
@@ -878,6 +890,12 @@ def parse_args():
     p.add_argument("--no-visual-audit", action="store_true")
     p.add_argument("--prebaked-cache", action="store_true",
                    help="Skip border-crop & Shades-of-Gray at runtime when verified pre-baked in fast cache")
+    p.add_argument("--fixed-platt-a", type=float, default=None,
+                   help="Optional pre-frozen Platt slope (a) for out-of-sample lockbox calibration")
+    p.add_argument("--fixed-platt-b", type=float, default=None,
+                   help="Optional pre-frozen Platt intercept (b) for out-of-sample lockbox calibration")
+    p.add_argument("--fixed-thr98", type=float, default=None,
+                   help="Optional pre-frozen calibrated probability threshold for out-of-sample confusion audit")
     return p.parse_args()
 
 

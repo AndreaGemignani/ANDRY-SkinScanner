@@ -289,6 +289,23 @@ def pil_to_medsiglip_tensor(img: Image.Image):
     return np.ascontiguousarray(chw)
 
 
+def get_tta_view_weights(tta_mode: str) -> List[float]:
+    """Returns normalized view weights (summing to 1.0) for each deterministic TTA policy."""
+    if tta_mode == "none":
+        return [1.0]
+    if tta_mode == "d4_4":
+        return [0.25, 0.25, 0.25, 0.25]
+    if tta_mode == "d4_8":
+        return [0.125] * 8
+    if tta_mode == "d4_4_multiscale":
+        return [1.0 / 6.0] * 6
+    if tta_mode == "d4_4_ms8020":
+        return [0.20, 0.20, 0.20, 0.20, 0.10, 0.10]
+    if tta_mode == "d4_8_ms8020":
+        return [0.10] * 8 + [0.10, 0.10]
+    raise ValueError(f"Unknown tta_mode: {tta_mode}")
+
+
 class DermoscopicTransform:
     """Unified deterministic/stochastic dermoscopic transform for V5 training & eval."""
 
@@ -353,23 +370,27 @@ class DermoscopicTransform:
         base = self._preprocess_base(img)
         global_sq = aspect_preserving_square(base, self.cfg.image_size, mode=self.cfg.geometry_mode)
 
+        def _center_zoom_pair() -> List[Image.Image]:
+            w, h = base.size
+            s = max(32, int(round(min(w, h) * self.cfg.multiscale_zoom_ratio)))
+            x0, y0 = (w - s) // 2, (h - s) // 2
+            zoom_sq = base.crop((x0, y0, x0 + s, y0 + s)).resize(
+                (self.cfg.image_size, self.cfg.image_size), resample=Image.Resampling.LANCZOS
+            )
+            return [zoom_sq, apply_d4_transform(zoom_sq, 4)]
+
         if mode == "none":
             views = [global_sq]
         elif mode == "d4_4":
             views = [apply_d4_transform(global_sq, k) for k in (0, 1, 2, 3)]
         elif mode == "d4_8":
             views = [apply_d4_transform(global_sq, k) for k in range(8)]
-        elif mode == "d4_4_multiscale":
+        elif mode in ("d4_4_multiscale", "d4_4_ms8020"):
             # 4 global D4 views + 2 detail zoom views (center 0.78x) preserving global view
-            views = [apply_d4_transform(global_sq, k) for k in (0, 1, 2, 3)]
-            w, h = base.size
-            s = int(round(min(w, h) * self.cfg.multiscale_zoom_ratio))
-            x0, y0 = (w - s) // 2, (h - s) // 2
-            zoom_sq = base.crop((x0, y0, x0 + s, y0 + s)).resize(
-                (self.cfg.image_size, self.cfg.image_size), resample=Image.Resampling.LANCZOS
-            )
-            views.append(zoom_sq)
-            views.append(apply_d4_transform(zoom_sq, 4))  # horizontal flip of detail view
+            views = [apply_d4_transform(global_sq, k) for k in (0, 1, 2, 3)] + _center_zoom_pair()
+        elif mode == "d4_8_ms8020":
+            # 8 full D4 global views + 2 detail zoom views (center 0.78x)
+            views = [apply_d4_transform(global_sq, k) for k in range(8)] + _center_zoom_pair()
         else:
             raise ValueError(f"Unknown tta_mode: {mode}")
 

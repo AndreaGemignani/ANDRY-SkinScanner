@@ -22,9 +22,11 @@ Architecture & Compute Efficiency (2-Stage Feature-Level Multi-View):
 """
 
 import argparse
+import hashlib
 import json
 import os
 import random
+import shutil
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -61,6 +63,35 @@ from .verifier import (
 )
 
 
+def _save_atomic_npz(path: str, **arrays: Any) -> None:
+    """Writes an uncompressed .npz atomically via an open file handle (avoids numpy auto-appending .npz)."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "wb") as f:
+            np.savez(f, **arrays)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _isic_ids_sha256(ids: List[str]) -> str:
+    h = hashlib.sha256()
+    for cid in ids:
+        h.update(cid.encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
 class MultiViewExtractDataset(Dataset):
     def __init__(self, df: pd.DataFrame, transform: DermoscopicTransform):
         self.df = df.reset_index(drop=True)
@@ -95,32 +126,20 @@ def extract_multiview_features(
     precision: str = "auto",
     include_locked_f5: bool = False,
     prebaked_cache: bool = False,
+    resume_dir: Optional[str] = None,
+    chunk_size: int = 2000,
+    keep_chunks: bool = False,
 ) -> Dict[str, Any]:
     """
     Extracts 6-view native high-res Stage-1 features for the specified split subset.
     In `ablation` mode, extracts folds 1..4 ONLY by default (keeping Fold 5 strictly locked).
+    Resume-safe: saves atomic chunks every `chunk_size` images into `resume_dir` so Colab
+    disconnects never lose more than one chunk, and skips automatically if `out_npz` is already valid.
     """
     from transformers import AutoModel
 
     t0 = time.perf_counter()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    autocast_dtype, _ = detect_precision(precision, device)
-    use_amp = device.type == "cuda" and autocast_dtype in (torch.float16, torch.bfloat16)
-
-    ckpt = torch.load(stage1_ckpt_path, map_location="cpu", weights_only=False)
-    raw_cfg = ckpt["config"]
-    img_cfg = ImagePipelineConfig(**raw_cfg["image"])
-    mdl_cfg = ModelConfig(**raw_cfg["model"])
-
-    if prebaked_cache:
-        rep_path = os.path.join(os.path.dirname(os.path.abspath(images_dir)), "fast_dataset_report.json")
-        if os.path.isfile(rep_path):
-            with open(rep_path, "r", encoding="utf-8") as rf:
-                rep = json.load(rf)
-            assert bool(rep.get("prebaked_border_crop", False)) == bool(img_cfg.enable_border_crop), \
-                f"Prebaked cache border_crop mismatch: cache={rep.get('prebaked_border_crop')} vs cfg={img_cfg.enable_border_crop}"
-            assert abs(float(rep.get("prebaked_color_constancy_alpha", 0.0)) - float(img_cfg.color_constancy_alpha)) < 1e-6, \
-                f"Prebaked cache cc_alpha mismatch: cache={rep.get('prebaked_color_constancy_alpha')} vs cfg={img_cfg.color_constancy_alpha}"
+    ckpt_sha = sha256_file(stage1_ckpt_path)
 
     df_all = pd.read_csv(splits_csv)
     assert len(df_all) == 25331, f"Expected 25,331 ISIC2019 rows, got {len(df_all)}"
@@ -133,63 +152,222 @@ def extract_multiview_features(
     else:
         raise ValueError(f"Unsupported extract mode: {mode}")
 
-    df_sub = resolve_image_paths(df_sub, images_dir)
-
-    hf_backbone = AutoModel.from_pretrained(
-        mdl_cfg.base_model_id,
-        revision=mdl_cfg.base_model_revision,
-        dtype=autocast_dtype if device.type == "cuda" else torch.float32,
-    )
-    model = ANDRYV5Model(hf_backbone, mdl_cfg, hidden_dim=1152).to(device)
-    if device.type == "cuda" and autocast_dtype in (torch.float16, torch.bfloat16):
-        model.cast_frozen_prefix(autocast_dtype)
-    model.load_trainable_state_dict(ckpt["trainable_state_dict"])
-    model.set_eval_mode()
-
-    tf = DermoscopicTransform(img_cfg, is_train=False, skip_base_preprocess=prebaked_cache)
-    ds = MultiViewExtractDataset(df_sub, transform=tf)
-    loader = DataLoader(
-        ds,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=(device.type == "cuda"),
-    )
-
     n = len(df_sub)
     n_views = len(MULTIVIEW_B2_NAMES)
+    expected_ids = df_sub["isic_id"].astype(str).tolist()
+    ids_sha = _isic_ids_sha256(expected_ids)
+
+    ckpt = torch.load(stage1_ckpt_path, map_location="cpu", weights_only=False)
+    raw_cfg = ckpt["config"]
+    img_cfg = ImagePipelineConfig(**raw_cfg["image"])
+    mdl_cfg = ModelConfig(**raw_cfg["model"])
     feat_dim = 2304 if mdl_cfg.pool_mode == "map_gated_spatial" else 1152
+
+    meta_path = out_npz.replace(".npz", "_meta.json")
+    if os.path.isfile(out_npz) and os.path.isfile(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as mf:
+                existing_meta = json.load(mf)
+            if (
+                existing_meta.get("stage1_ckpt_sha256") == ckpt_sha
+                and int(existing_meta.get("n_images", -1)) == n
+                and int(existing_meta.get("feature_dim", -1)) == feat_dim
+                and bool(existing_meta.get("include_locked_f5", False)) == bool(include_locked_f5)
+                and (existing_meta.get("isic_ids_sha256") in (None, ids_sha))
+            ):
+                with np.load(out_npz, allow_pickle=False) as existing_data:
+                    if (
+                        len(existing_data["isic_ids"]) == n
+                        and tuple(existing_data["features"].shape) == (n, n_views, feat_dim)
+                    ):
+                        print(
+                            f"[Extract B2] Verified existing complete features: {out_npz} "
+                            f"({os.path.getsize(out_npz)/1024**2:.1f} MiB, n={n}) -> skipping extraction!",
+                            flush=True,
+                        )
+                        return existing_meta
+        except Exception as exc:
+            print(f"[Extract B2] Existing {out_npz} failed validation ({exc}) -> will rebuild.", flush=True)
+
+    if prebaked_cache:
+        rep_path = os.path.join(os.path.dirname(os.path.abspath(images_dir)), "fast_dataset_report.json")
+        if os.path.isfile(rep_path):
+            with open(rep_path, "r", encoding="utf-8") as rf:
+                rep = json.load(rf)
+            assert bool(rep.get("prebaked_border_crop", False)) == bool(img_cfg.enable_border_crop), \
+                f"Prebaked cache border_crop mismatch: cache={rep.get('prebaked_border_crop')} vs cfg={img_cfg.enable_border_crop}"
+            assert abs(float(rep.get("prebaked_color_constancy_alpha", 0.0)) - float(img_cfg.color_constancy_alpha)) < 1e-6, \
+                f"Prebaked cache cc_alpha mismatch: cache={rep.get('prebaked_color_constancy_alpha')} vs cfg={img_cfg.color_constancy_alpha}"
+
+    df_sub = resolve_image_paths(df_sub, images_dir)
+
+    chunk_size = max(1, int(chunk_size))
+    if resume_dir is None:
+        base_no_ext = out_npz[:-4] if out_npz.endswith(".npz") else out_npz
+        resume_dir = f"{base_no_ext}_chunks"
+    os.makedirs(resume_dir, exist_ok=True)
+
+    expected_manifest = {
+        "stage1_ckpt_sha256": ckpt_sha,
+        "isic_ids_sha256": ids_sha,
+        "n_images": int(n),
+        "n_views": int(n_views),
+        "feature_dim": int(feat_dim),
+        "include_locked_f5": bool(include_locked_f5),
+        "mode": str(mode),
+        "chunk_size": int(chunk_size),
+    }
+    manifest_path = os.path.join(resume_dir, "manifest.json")
+    if os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                old_manifest = json.load(mf)
+        except Exception:
+            old_manifest = None
+        if old_manifest != expected_manifest:
+            print(f"[Extract B2] Resume manifest mismatch in {resume_dir} -> clearing stale chunks.", flush=True)
+            for fn in os.listdir(resume_dir):
+                if fn.startswith("chunk_") and fn.endswith(".npz"):
+                    try:
+                        os.remove(os.path.join(resume_dir, fn))
+                    except OSError:
+                        pass
+            save_atomic_json(expected_manifest, manifest_path)
+    else:
+        save_atomic_json(expected_manifest, manifest_path)
 
     all_feats = np.empty((n, n_views, feat_dim), dtype=np.float16)
     all_bin = np.empty((n, n_views), dtype=np.float32)
     all_aux = np.empty((n, n_views, len(CLASS_ORDER)), dtype=np.float32)
 
-    done = 0
-    for step, batch in enumerate(loader, start=1):
-        x = batch["pixel_values"].to(device, non_blocking=True)  # (B, 6, 3, 448, 448)
-        row_idx = batch["row_index"].numpy()
-        B, V, C, H, W = x.shape
-        x_flat = x.view(B * V, C, H, W)
+    chunk_ranges: List[Tuple[int, int]] = [(s, min(s + chunk_size, n)) for s in range(0, n, chunk_size)]
+    pending_chunks: List[Tuple[int, int, str]] = []
+    resumed_imgs = 0
+    resumed_chunks = 0
 
-        with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=use_amp):
-            out = model(x_flat)
+    for c_start, c_end in chunk_ranges:
+        c_len = c_end - c_start
+        c_path = os.path.join(resume_dir, f"chunk_{c_start:06d}_{c_end:06d}.npz")
+        loaded_ok = False
+        if os.path.isfile(c_path):
+            try:
+                with np.load(c_path, allow_pickle=False) as cd:
+                    c_ids = cd["isic_ids"].astype(str).tolist()
+                    c_feats = cd["features"]
+                    c_bin = cd["view_bin_logits"]
+                    c_aux = cd["view_aux_logits"]
+                    if (
+                        c_ids == expected_ids[c_start:c_end]
+                        and tuple(c_feats.shape) == (c_len, n_views, feat_dim)
+                        and tuple(c_bin.shape) == (c_len, n_views)
+                        and tuple(c_aux.shape) == (c_len, n_views, len(CLASS_ORDER))
+                    ):
+                        all_feats[c_start:c_end] = c_feats
+                        all_bin[c_start:c_end] = c_bin
+                        all_aux[c_start:c_end] = c_aux
+                        loaded_ok = True
+                        resumed_imgs += c_len
+                        resumed_chunks += 1
+            except Exception as exc:
+                print(f"[Extract B2] Corrupted chunk {os.path.basename(c_path)} ({exc}) -> will recompute.", flush=True)
+                try:
+                    os.remove(c_path)
+                except OSError:
+                    pass
+        if not loaded_ok:
+            pending_chunks.append((c_start, c_end, c_path))
 
-        feats = out["fused_feature"].float().view(B, V, feat_dim).cpu().numpy().astype(np.float16)
-        b_log = out["binary_logit"].float().view(B, V).cpu().numpy()
-        a_log = out["aux_logits"].float().view(B, V, len(CLASS_ORDER)).cpu().numpy()
+    if resumed_chunks > 0:
+        print(
+            f"[Extract B2] Resumed cleanly: {resumed_chunks}/{len(chunk_ranges)} chunks "
+            f"({resumed_imgs}/{n} imgs, {resumed_imgs/n*100:.1f}%) loaded from {resume_dir}",
+            flush=True,
+        )
 
-        all_feats[row_idx] = feats
-        all_bin[row_idx] = b_log
-        all_aux[row_idx] = a_log
-        done += B
-        if step == 1 or step % 100 == 0 or done == n:
-            el = time.perf_counter() - t0
-            print(f"[Extract B2] {done:5d}/{n} imgs ({done*V} views) | {done/max(el, 1e-3):.1f} img/s")
+    if pending_chunks:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        autocast_dtype, _ = detect_precision(precision, device)
+        use_amp = device.type == "cuda" and autocast_dtype in (torch.float16, torch.bfloat16)
 
-    os.makedirs(os.path.dirname(os.path.abspath(out_npz)), exist_ok=True)
-    np.savez(
+        hf_backbone = AutoModel.from_pretrained(
+            mdl_cfg.base_model_id,
+            revision=mdl_cfg.base_model_revision,
+            dtype=autocast_dtype if device.type == "cuda" else torch.float32,
+        )
+        model = ANDRYV5Model(hf_backbone, mdl_cfg, hidden_dim=1152).to(device)
+        if device.type == "cuda" and autocast_dtype in (torch.float16, torch.bfloat16):
+            model.cast_frozen_prefix(autocast_dtype)
+        model.load_trainable_state_dict(ckpt["trainable_state_dict"])
+        model.set_eval_mode()
+
+        tf = DermoscopicTransform(img_cfg, is_train=False, skip_base_preprocess=prebaked_cache)
+        t_extract = time.perf_counter()
+        newly_done = 0
+        total_done = resumed_imgs
+        log_every_steps = max(1, 400 // max(1, int(batch_size)))
+
+        for c_idx, (c_start, c_end, c_path) in enumerate(pending_chunks, start=1):
+            c_len = c_end - c_start
+            c_df = df_sub.iloc[c_start:c_end].reset_index(drop=True)
+            ds = MultiViewExtractDataset(c_df, transform=tf)
+            loader_kwargs: Dict[str, Any] = {
+                "batch_size": batch_size,
+                "shuffle": False,
+                "num_workers": num_workers,
+                "pin_memory": (device.type == "cuda"),
+            }
+            if num_workers > 0:
+                loader_kwargs["prefetch_factor"] = 2
+            loader = DataLoader(ds, **loader_kwargs)
+
+            c_feats = np.empty((c_len, n_views, feat_dim), dtype=np.float16)
+            c_bin = np.empty((c_len, n_views), dtype=np.float32)
+            c_aux = np.empty((c_len, n_views, len(CLASS_ORDER)), dtype=np.float32)
+
+            for step, batch in enumerate(loader, start=1):
+                x = batch["pixel_values"].to(device, non_blocking=True)  # (B, 6, 3, 448, 448)
+                local_idx = batch["row_index"].numpy()
+                B, V, C, H, W = x.shape
+                x_flat = x.view(B * V, C, H, W)
+
+                with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=use_amp):
+                    out = model(x_flat)
+
+                c_feats[local_idx] = out["fused_feature"].float().view(B, V, feat_dim).cpu().numpy().astype(np.float16)
+                c_bin[local_idx] = out["binary_logit"].float().view(B, V).cpu().numpy()
+                c_aux[local_idx] = out["aux_logits"].float().view(B, V, len(CLASS_ORDER)).cpu().numpy()
+
+                newly_done += B
+                total_done += B
+                if (c_idx == 1 and step == 1) or step % log_every_steps == 0 or step == len(loader):
+                    el = time.perf_counter() - t_extract
+                    rate = newly_done / max(el, 1e-3)
+                    rem_min = ((n - total_done) / max(rate, 1e-3)) / 60.0
+                    print(
+                        f"[Extract B2] {total_done:5d}/{n} imgs ({total_done*V} views, {total_done/n*100:5.1f}%) | "
+                        f"{rate:.1f} img/s | ETA={rem_min:.1f}m",
+                        flush=True,
+                    )
+
+            _save_atomic_npz(
+                c_path,
+                isic_ids=np.asarray(expected_ids[c_start:c_end], dtype="U32"),
+                features=c_feats,
+                view_bin_logits=c_bin,
+                view_aux_logits=c_aux,
+            )
+            all_feats[c_start:c_end] = c_feats
+            all_bin[c_start:c_end] = c_bin
+            all_aux[c_start:c_end] = c_aux
+            print(
+                f"[Extract B2] Saved chunk {c_start:06d}..{c_end:06d} "
+                f"({os.path.getsize(c_path)/1024**2:.1f} MiB) -> {c_path}",
+                flush=True,
+            )
+
+    _save_atomic_npz(
         out_npz,
-        isic_ids=np.asarray(df_sub["isic_id"].astype(str).tolist(), dtype="U32"),
+        isic_ids=np.asarray(expected_ids, dtype="U32"),
         features=all_feats,
         view_bin_logits=all_bin,
         view_aux_logits=all_aux,
@@ -198,18 +376,28 @@ def extract_multiview_features(
 
     meta = {
         "stage1_ckpt": os.path.abspath(stage1_ckpt_path),
-        "stage1_ckpt_sha256": sha256_file(stage1_ckpt_path),
+        "stage1_ckpt_sha256": ckpt_sha,
+        "isic_ids_sha256": ids_sha,
         "n_images": int(n),
         "n_views": int(n_views),
         "feature_dim": int(feat_dim),
         "view_names": list(MULTIVIEW_B2_NAMES),
         "include_locked_f5": bool(include_locked_f5),
+        "resumed_chunks": int(resumed_chunks),
+        "total_chunks": int(len(chunk_ranges)),
         "elapsed_sec": round(time.perf_counter() - t0, 2),
         "stage1_config": raw_cfg,
     }
-    meta_path = out_npz.replace(".npz", "_meta.json")
     save_atomic_json(meta, meta_path)
-    print(f"Saved 6-view B2 features: {out_npz} ({os.path.getsize(out_npz)/1024**2:.1f} MiB)")
+    print(f"Saved 6-view B2 features: {out_npz} ({os.path.getsize(out_npz)/1024**2:.1f} MiB)", flush=True)
+
+    if (not keep_chunks) and os.path.isdir(resume_dir):
+        try:
+            shutil.rmtree(resume_dir)
+            print(f"[Extract B2] Cleaned up temporary chunk dir: {resume_dir}", flush=True)
+        except OSError as exc:
+            print(f"[Extract B2] Warning cleaning chunk dir {resume_dir}: {exc}", flush=True)
+
     return meta
 
 
@@ -630,6 +818,9 @@ def main():
     pe.add_argument("--precision", default="auto", choices=["auto", "bf16", "fp16", "fp32"])
     pe.add_argument("--include-locked-f5", action="store_true")
     pe.add_argument("--prebaked-cache", action="store_true")
+    pe.add_argument("--resume-dir", default=None, help="Directory for atomic chunk checkpoints (defaults to <out_npz>_chunks)")
+    pe.add_argument("--chunk-size", type=int, default=2000, help="Images per atomic resume chunk (default: 2000)")
+    pe.add_argument("--keep-chunks", action="store_true", help="Keep chunk files after final .npz is written")
 
     pt = sub.add_parser("train", help="Train GatedMultiViewAggregator on cached 6-view features")
     pt.add_argument("--features-npz", required=True)
@@ -668,6 +859,9 @@ def main():
             precision=args.precision,
             include_locked_f5=args.include_locked_f5,
             prebaked_cache=args.prebaked_cache,
+            resume_dir=args.resume_dir,
+            chunk_size=args.chunk_size,
+            keep_chunks=args.keep_chunks,
         )
     elif args.cmd == "train":
         train_multiview_b2(

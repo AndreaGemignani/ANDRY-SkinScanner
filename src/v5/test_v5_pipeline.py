@@ -30,6 +30,7 @@ from src.v5.image_pipeline import (
     DermoscopicTransform,
     apply_d4_transform,
     aspect_preserving_square,
+    get_tta_view_weights,
     safe_dermoscopic_border_crop,
     shades_of_gray_color_constancy,
 )
@@ -114,15 +115,25 @@ def test_image_and_color_pipeline():
     fl2 = apply_d4_transform(apply_d4_transform(sq_img, 4), 4)
     assert np.array_equal(np.asarray(sq_img), np.asarray(fl2))
 
-    # 5. Full transform & TTA views
+    # 5. Full transform & TTA views (including weighted multiscale ms8020)
     cfg = ImagePipelineConfig(geometry_mode="aspect_crop", enable_border_crop=True, color_constancy_alpha=0.5)
     tf_tr = DermoscopicTransform(cfg, is_train=True)
     tf_ev = DermoscopicTransform(cfg, is_train=False)
     t_tr = tf_tr(rect)
     assert tuple(t_tr.shape) == (3, 448, 448)
-    for tta, exp_v in [("none", 1), ("d4_4", 4), ("d4_8", 8), ("d4_4_multiscale", 6)]:
+    for tta, exp_v in [
+        ("none", 1),
+        ("d4_4", 4),
+        ("d4_8", 8),
+        ("d4_4_multiscale", 6),
+        ("d4_4_ms8020", 6),
+        ("d4_8_ms8020", 10),
+    ]:
         views = tf_ev.build_tta_views(rect, tta)
-        assert len(views) == exp_v and all(tuple(v.shape) == (3, 448, 448) for v in views)
+        weights = get_tta_view_weights(tta)
+        assert len(views) == exp_v and len(weights) == exp_v
+        assert abs(sum(weights) - 1.0) < 1e-6
+        assert all(tuple(v.shape) == (3, 448, 448) for v in views)
 
     # 6. Chroma 4:4:4 JPEG save test
     with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tfp:
@@ -206,18 +217,32 @@ def test_torch_model_and_losses():
         def forward(self, x):
             return self.mlp(self.layernorm(x.mean(dim=1) + self.probe.squeeze(1)))
 
+    class MockEncoder(nn.Module):
+        def __init__(self, d, n_layers):
+            super().__init__()
+            self.layers = nn.ModuleList([MockLayer(d) for _ in range(n_layers)])
+            self.gradient_checkpointing = False
+            self._gradient_checkpointing_func = None
+
+        def forward(self, h):
+            for layer in self.layers:
+                if self.gradient_checkpointing and self.training and self._gradient_checkpointing_func is not None:
+                    h = self._gradient_checkpointing_func(layer, h)
+                else:
+                    h = layer(h)
+            return h
+
     class MockVision(nn.Module):
         def __init__(self, d=32, n_layers=8):
             super().__init__()
             self.embeddings = nn.Conv2d(3, d, kernel_size=14, stride=14)
-            self.encoder = SimpleNamespace(layers=nn.ModuleList([MockLayer(d) for _ in range(n_layers)]))
-            self.encoder_layers = self.encoder.layers  # register as submodule
+            self.encoder = MockEncoder(d, n_layers)
             self.post_layernorm = nn.LayerNorm(d)
             self.head = MockPoolerHead(d)
+
         def forward(self, pixel_values, return_dict=True):
             h = self.embeddings(pixel_values).flatten(2).transpose(1, 2)
-            for l in self.encoder_layers:
-                h = l(h)
+            h = self.encoder(h)
             h = self.post_layernorm(h)
             p = self.head(h)
             return SimpleNamespace(last_hidden_state=h, pooler_output=p)
@@ -231,23 +256,40 @@ def test_torch_model_and_losses():
     default_mcfg = ModelConfig()
     assert default_mcfg.pool_mode == "map_gated_spatial"
 
-    mcfg = ModelConfig(last_n_blocks=3, unfreeze_vision_pooler=True, pool_mode="map_gated_spatial", lora_rank=4)
-    tcfg = TrainConfig(head_lr=3e-4, pooler_lr=1e-4, vision_top_lr=3e-5, llrd_decay=0.85, weight_decay_2d=0.05, weight_decay_1d=0.0)
+    mcfg = ModelConfig(
+        last_n_blocks=3,
+        unfreeze_vision_pooler=True,
+        pool_mode="map_gated_spatial",
+        lora_rank=4,
+        gradient_checkpointing=True,
+    )
+    tcfg = TrainConfig(
+        head_lr=3e-4,
+        pooler_lr=1e-4,
+        vision_top_lr=3e-5,
+        lora_lr=1e-4,
+        llrd_decay=0.85,
+        weight_decay_2d=0.05,
+        weight_decay_1d=0.0,
+    )
     lcfg = LossConfig(site_prior_tau=0.75, within_center_mel_rank=True, mel_bkl_pair_weight=1.35)
 
     model = ANDRYV5Model(MockHFModel(), mcfg, hidden_dim=32)
     pa = model.parameter_audit()
     assert pa["trainable_pooler_params"] > 0, "vision.head + post_layernorm MUST be unfrozen!"
     assert pa["trainable_spatial_pooler_params"] > 0
+    assert pa["trainable_lora_params"] > 0
     assert model.lora_modules_count == 5 * 4  # 5 frozen prefix layers x 4 attention projections
 
     pgs = build_v5_optimizer_param_groups(model, tcfg)
+    lora_pgs = [pg for pg in pgs if pg["group_name"].startswith("lora_prefix")]
+    assert len(lora_pgs) >= 1 and all(abs(pg["lr"] - tcfg.lora_lr) < 1e-12 for pg in lora_pgs)
     for pg in pgs:
         if pg["weight_decay"] > 0:
             for p in pg["params"]:
                 assert p.ndim >= 2
 
-    # Forward + CCLA + Within-Center MEL Ranking Loss + Backward + EMA
+    # Forward + CCLA + Within-Center MEL Ranking Loss + Backward + EMA (under gradient checkpointing)
     from src.v5.losses import compute_center_prior_deltas
     x = torch.randn(8, 3, 56, 56)
     yc = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7], dtype=torch.long)
@@ -261,8 +303,11 @@ def test_torch_model_and_losses():
     assert c_deltas[0] > c_deltas[1]  # Higher-prevalence center gets positive delta
     crit = ANDRYV5Loss(lcfg, priors, center_prior_deltas=c_deltas)
     ema = ModelEMA(model, decay=0.99)
+    opt = torch.optim.AdamW(pgs)
 
     model.set_train_mode()
+    assert model.vision.encoder.training is True
+    assert model.vision.embeddings.training is False
     out = model(x, return_attention=True)
     assert out["binary_logit"].dtype == torch.float32
     assert out["aux_logits"].dtype == torch.float32
@@ -271,6 +316,17 @@ def test_torch_model_and_losses():
     losses = crit(out["binary_logit"], out["aux_logits"], yb, yc, center_index=ci)
     assert losses["n_mel_pairs"] == 2  # Within-center pairs for center=0 (MEL vs NV & BKL)
     losses["loss"].backward()
+    # Step 1 activates lora_B (!= 0), then step 2 proves BOTH lora_A and lora_B across all 5 prefix layers receive grads
+    opt.step()
+    opt.zero_grad()
+    out2 = model(x, return_attention=True)
+    losses2 = crit(out2["binary_logit"], out2["aux_logits"], yb, yc, center_index=ci)
+    losses2["loss"].backward()
+    lora_params = [(n, p) for n, p in model.named_parameters() if ".lora_A" in n or ".lora_B" in n]
+    assert len(lora_params) == 5 * 4 * 2
+    for lname, lp in lora_params:
+        assert lp.grad is not None, f"Missing gradient on {lname}!"
+        assert float(lp.grad.abs().sum()) > 0.0, f"Zero gradient on {lname} under gradient_checkpointing!"
     ema.update(model)
 
     # Verify exactness of aux_logits_to_suspicious_logit
@@ -282,13 +338,15 @@ def test_torch_model_and_losses():
     # Save & reload trainable state dict
     sd = model.trainable_state_dict()
     model.load_trainable_state_dict(sd)
-    print("[PASS] test_torch_model_and_losses (including CCLA + within-center MEL rank)")
+    model.set_eval_mode()
+    assert model.vision.encoder.training is False
+    print("[PASS] test_torch_model_and_losses (including CCLA + LoRA grad_ckpt + within-center MEL rank)")
 
 
 def test_multiview_b2_and_verifier():
     import torch
     from src.v5.image_pipeline import MULTIVIEW_B2_NAMES
-    from src.v5.multiview_b2 import GatedMultiViewAggregator, summarize_view_attention_by_class
+    from src.v5.multiview_b2 import GatedMultiViewAggregator, _save_atomic_npz, summarize_view_attention_by_class
     from src.v5.verifier import (
         append_ledger_entry,
         evaluate_with_hard_gates,
@@ -304,6 +362,16 @@ def test_multiview_b2_and_verifier():
     views = tf.build_multiview_b2_views(hi_res)
     assert len(views) == len(MULTIVIEW_B2_NAMES) == 6
     assert all(tuple(v.shape) == (3, 448, 448) for v in views)
+
+    # 1b. Atomic NPZ chunk write/read roundtrip
+    with tempfile.TemporaryDirectory() as tmp_npz_dir:
+        npz_path = os.path.join(tmp_npz_dir, "chunk_000000_000004.npz")
+        arr_f = np.arange(24, dtype=np.float16).reshape(4, 6)
+        _save_atomic_npz(npz_path, isic_ids=np.asarray(["A", "B", "C", "D"], dtype="U32"), features=arr_f)
+        assert os.path.isfile(npz_path)
+        with np.load(npz_path, allow_pickle=False) as loaded:
+            assert loaded["isic_ids"].astype(str).tolist() == ["A", "B", "C", "D"]
+            assert np.array_equal(loaded["features"], arr_f)
 
     # 2. GatedMultiViewAggregator forward/backward + normalized view gates
     agg = GatedMultiViewAggregator(in_dim=64, n_views=6, proj_dim=32, attn_hidden=16, view_drop_p=0.2)
@@ -321,7 +389,7 @@ def test_multiview_b2_and_verifier():
         out_ev = agg(vf, stage1_v0_bin_logit=s1_b, stage1_v0_aux_logits=s1_a)
     assert (out_ev["view_weights"] >= 0).all()
 
-    # 3. Verifiable Safety Harness + Ledger + Visual Audit Panel
+    # 3. Verifiable Safety Harness + Locked OOS Platt/Threshold + Ledger + Visual Audit Panel
     rng = np.random.default_rng(7)
     n = 240
     classes = np.tile(np.array(CLASS_ORDER), n // 8)
@@ -358,6 +426,19 @@ def test_multiview_b2_and_verifier():
         assert rep["verdict"] in ("PROMOTED", "KEEP_DEV", "REJECT")
         assert len(rep["risk_coverage_curve"]) == 6
         assert rep["center_shortcut_diagnostics"]["available"] is True
+
+        rep_locked = evaluate_with_hard_gates(
+            eval_df,
+            prob_col="p_fused",
+            logit_col="z_fused",
+            split_integrity=integ,
+            fixed_platt_a=0.9,
+            fixed_platt_b=-0.1,
+            fixed_thr98=0.05,
+        )
+        assert rep_locked["temperature"]["mode"] == "fixed_platt_external"
+        lta = rep_locked["locked_threshold_audit"]
+        assert "per_danger_class" in lta and "lower_specificity" in lta and "fn" in lta
 
         # Per-class attention summary
         vw = np.full((n, 6), 1.0 / 6.0)

@@ -55,7 +55,7 @@ class ImagePipelineConfig:
     illuminant_channel_gain_delta: float = 0.03
     illuminant_gamma_delta: float = 0.07
     illuminant_contrast_delta: float = 0.06
-    # Inference TTA: "none", "d4_4", "d4_8", or "d4_4_multiscale"
+    # Inference TTA: "none", "d4_4", "d4_8", "d4_4_multiscale", "d4_4_ms8020", or "d4_8_ms8020"
     eval_tta_mode: str = "d4_4"
     multiscale_zoom_ratio: float = 0.78
     # Stage-2 Gated Multi-View B2 parameters (global + tight zoom + 2x2 high-res overlapping tiles)
@@ -121,6 +121,7 @@ class TrainConfig:
     head_lr: float = 3e-4
     pooler_lr: float = 1e-4
     vision_top_lr: float = 3e-5
+    lora_lr: float = 1e-4
     llrd_decay: float = 0.85
     # Separated weight decay (0.0 on biases, LayerNorm, probes, GeM p)
     weight_decay_2d: float = 0.05

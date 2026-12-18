@@ -86,9 +86,20 @@ def current_git_commit(repo_dir: Optional[str] = None) -> Optional[str]:
             stderr=subprocess.DEVNULL,
             text=True,
         ).strip()
-        return out
+        if out:
+            return out
     except Exception:
-        return None
+        pass
+    stamp_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_git_commit.txt")
+    if os.path.isfile(stamp_path):
+        try:
+            with open(stamp_path, "r", encoding="utf-8") as f:
+                sha = f.read().strip()
+            if sha:
+                return sha
+        except Exception:
+            pass
+    return None
 
 
 def verify_split_disjointness(
@@ -231,6 +242,75 @@ def compute_risk_coverage_curve(
     return curve
 
 
+def compute_locked_threshold_audit(
+    df: pd.DataFrame,
+    prob_col: str,
+    threshold: float,
+) -> Dict[str, Any]:
+    """
+    Evaluates true out-of-sample confusion counts and per-danger-class sensitivity
+    at a pre-frozen probability threshold (`p >= threshold` -> positive/escalate).
+    """
+    thr = float(threshold)
+    y = df["target_suspicious"].to_numpy(dtype=np.int8)
+    cls = df["class_v3"].to_numpy()
+    p = df[prob_col].to_numpy(dtype=np.float64)
+
+    pred_pos = p >= thr
+    pos_m = y == 1
+    neg_m = y == 0
+
+    tp = int((pred_pos & pos_m).sum())
+    fp = int((pred_pos & neg_m).sum())
+    tn = int((~pred_pos & neg_m).sum())
+    fn = int((~pred_pos & pos_m).sum())
+
+    overall_sens = float(tp / (tp + fn)) if (tp + fn) > 0 else float("nan")
+    lower_spec = float(tn / (tn + fp)) if (tn + fp) > 0 else float("nan")
+    acc = float((tp + tn) / len(y)) if len(y) > 0 else float("nan")
+    bal_acc = (
+        float(0.5 * (overall_sens + lower_spec))
+        if (np.isfinite(overall_sens) and np.isfinite(lower_spec))
+        else float("nan")
+    )
+    ppv = float(tp / (tp + fp)) if (tp + fp) > 0 else float("nan")
+    npv = float(tn / (tn + fn)) if (tn + fn) > 0 else float("nan")
+
+    per_danger: Dict[str, Dict[str, Any]] = {}
+    for c in DANGER_CLASSES:
+        m = cls == c
+        if m.any():
+            n_c = int(m.sum())
+            tp_c = int((pred_pos & m).sum())
+            fn_c = int((~pred_pos & m).sum())
+            per_danger[c] = {
+                "n": n_c,
+                "tp": tp_c,
+                "fn": fn_c,
+                "sensitivity": float(tp_c / n_c),
+            }
+
+    below_n = int((~pred_pos).sum())
+    n_tot = int(len(y))
+    return {
+        "threshold": thr,
+        "n": n_tot,
+        "below_thr_n": below_n,
+        "below_thr_rate": float(below_n / n_tot) if n_tot > 0 else float("nan"),
+        "tp": tp,
+        "fp": fp,
+        "tn": tn,
+        "fn": fn,
+        "overall_sensitivity": overall_sens,
+        "lower_specificity": lower_spec,
+        "accuracy": acc,
+        "balanced_accuracy": bal_acc,
+        "ppv": ppv,
+        "npv": npv,
+        "per_danger_class": per_danger,
+    }
+
+
 def evaluate_with_hard_gates(
     pred_df: pd.DataFrame,
     prob_col: str = "p_fused",
@@ -238,27 +318,35 @@ def evaluate_with_hard_gates(
     baseline: Optional[Dict[str, float]] = None,
     split_integrity: Optional[Dict[str, Any]] = None,
     fixed_temperature: Optional[float] = None,
+    fixed_platt_a: Optional[float] = None,
+    fixed_platt_b: Optional[float] = None,
+    fixed_thr98: Optional[float] = None,
     tolerance_mel_auc: float = 0.0,
     tolerance_worst_danger: float = 0.005,
     tolerance_spec98: float = 0.005,
 ) -> Dict[str, Any]:
     """
     Runs the complete V5 Verifiable Harness:
-      - Raw metrics + Post-hoc Temperature Scaling (diagnostic on dev-val or fixed-T on lockbox)
+      - Raw metrics + Post-hoc Temperature / Platt Scaling (diagnostic on dev-val or locked external on confirm fold)
+      - Optional locked threshold confusion & per-danger sensitivity audit
       - Center shortcut audit + Risk-coverage abstention curve
       - Binary Hard Safety Gates -> verdict in {PROMOTED, KEEP_DEV, REJECT}
     """
     ref = baseline if baseline is not None else V3B_OOF_FUS50_TEMP_BASELINE
     raw_metrics = evaluate_predictions_df(pred_df, prob_col=prob_col, include_subgroups=True)
 
-    # Temperature scaling (if logits available)
+    # Temperature / monotonic Platt scaling (if logits available)
     y = pred_df["target_suspicious"].to_numpy(dtype=np.int8)
     if logit_col is not None and logit_col in pred_df.columns:
         z = pred_df[logit_col].to_numpy(dtype=np.float64)
     else:
         z = sp_logit(clip_prob(pred_df[prob_col].to_numpy(dtype=np.float64)))
 
-    if fixed_temperature is not None:
+    if fixed_platt_a is not None and fixed_platt_b is not None:
+        platt_a, platt_b = float(fixed_platt_a), float(fixed_platt_b)
+        temp = 1.0 / max(platt_a, 1e-6)
+        temp_mode = "fixed_platt_external"
+    elif fixed_temperature is not None:
         temp = float(fixed_temperature)
         platt_a, platt_b = 1.0 / temp, 0.0
         temp_mode = "fixed_external"
@@ -311,7 +399,7 @@ def evaluate_with_hard_gates(
     else:
         verdict = "KEEP_DEV"
 
-    return {
+    report: Dict[str, Any] = {
         "verdict": verdict,
         "all_hard_gates_passed": all_gates_pass,
         "hard_gates": {
@@ -348,6 +436,11 @@ def evaluate_with_hard_gates(
         "split_integrity_details": split_integrity,
         "baseline_used": ref,
     }
+    if fixed_thr98 is not None:
+        report["locked_threshold_audit"] = compute_locked_threshold_audit(
+            cal_df, prob_col="_p_temp", threshold=float(fixed_thr98)
+        )
+    return report
 
 
 def append_ledger_entry(
@@ -521,6 +614,9 @@ def main():
     p.add_argument("--ledger-path", required=True, help="Append-only ledger.jsonl output path")
     p.add_argument("--report-out", required=True, help="Full verification JSON report output path")
     p.add_argument("--fixed-temperature", type=float, default=None)
+    p.add_argument("--fixed-platt-a", type=float, default=None)
+    p.add_argument("--fixed-platt-b", type=float, default=None)
+    p.add_argument("--fixed-thr98", type=float, default=None)
     args = p.parse_args()
 
     pred_df = pd.read_csv(args.pred_csv)
@@ -536,6 +632,9 @@ def main():
         logit_col=args.logit_col,
         baseline=baseline,
         fixed_temperature=args.fixed_temperature,
+        fixed_platt_a=args.fixed_platt_a,
+        fixed_platt_b=args.fixed_platt_b,
+        fixed_thr98=args.fixed_thr98,
     )
     os.makedirs(os.path.dirname(os.path.abspath(args.report_out)), exist_ok=True)
     with open(args.report_out, "w", encoding="utf-8") as f:

@@ -630,7 +630,7 @@ def run_training(args):
             num_workers=cfg.train.num_workers,
             pin_memory=(device.type == "cuda"),
             drop_last=False,
-            persistent_workers=(cfg.train.num_workers > 0),
+            persistent_workers=False,
         )
 
         model.set_train_mode()
@@ -716,6 +716,10 @@ def run_training(args):
                     },
                     heartbeat_path,
                 )
+
+        del train_loader
+        import gc
+        gc.collect()
 
         if is_ddp:
             dist.barrier()

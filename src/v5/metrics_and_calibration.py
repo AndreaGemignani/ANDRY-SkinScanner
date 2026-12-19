@@ -18,7 +18,6 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import minimize_scalar
 from scipy.special import expit, logit as sp_logit
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     average_precision_score,
     balanced_accuracy_score,
@@ -87,12 +86,32 @@ def ece_15_bins(y: np.ndarray, p: np.ndarray, n_bins: int = 15) -> float:
 
 
 def calibration_slope_intercept(y: np.ndarray, p: np.ndarray) -> Tuple[float, float]:
-    if len(np.unique(y)) < 2:
+    """Exact unregularized logistic calibration slope & intercept via SciPy L-BFGS-B (no sklearn C deprecation)."""
+    from scipy.optimize import minimize
+
+    y_f = np.asarray(y, dtype=np.float64)
+    if len(np.unique(y_f)) < 2:
         return float("nan"), float("nan")
-    z = sp_logit(clip_prob(p)).reshape(-1, 1)
-    lr = LogisticRegression(C=1e12, solver="lbfgs", max_iter=1000)
-    lr.fit(z, y)
-    return float(lr.coef_[0, 0]), float(lr.intercept_[0])
+    z = sp_logit(clip_prob(p)).astype(np.float64)
+
+    def _loss_and_grad(params):
+        a, b = float(params[0]), float(params[1])
+        lin = np.clip(a * z + b, -40.0, 40.0)
+        pr = expit(lin)
+        # Stable binary cross-entropy: log(1 + exp(lin)) - y * lin
+        loss = float(np.mean(np.logaddexp(0.0, lin) - y_f * lin))
+        diff = (pr - y_f) / float(len(y_f))
+        grad = np.array([float(np.dot(diff, z)), float(np.sum(diff))], dtype=np.float64)
+        return loss, grad
+
+    res = minimize(
+        _loss_and_grad,
+        x0=np.array([1.0, 0.0], dtype=np.float64),
+        jac=True,
+        method="L-BFGS-B",
+        options={"maxiter": 500, "ftol": 1e-12},
+    )
+    return float(res.x[0]), float(res.x[1])
 
 
 def mean_spec_95_100(y: np.ndarray, p: np.ndarray) -> float:

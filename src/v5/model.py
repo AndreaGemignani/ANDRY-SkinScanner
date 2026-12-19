@@ -302,18 +302,22 @@ class ANDRYV5Model(nn.Module):
 
         self._encoder_module = getattr(self.vision, "encoder", None)
         if cfg.gradient_checkpointing:
-            if hasattr(vision_backbone, "gradient_checkpointing_enable"):
+            if self._encoder_module is not None:
+                self._encoder_module.gradient_checkpointing = True
+                self._encoder_module._gradient_checkpointing_func = functools.partial(
+                    torch_ckpt.checkpoint, use_reentrant=False
+                )
+            elif hasattr(vision_backbone, "activation_checkpointing_enable"):
+                vision_backbone.activation_checkpointing_enable(
+                    gradient_checkpointing_kwargs={"use_reentrant": False}
+                )
+            elif hasattr(vision_backbone, "gradient_checkpointing_enable"):
                 try:
                     vision_backbone.gradient_checkpointing_enable(
                         gradient_checkpointing_kwargs={"use_reentrant": False}
                     )
                 except TypeError:
                     vision_backbone.gradient_checkpointing_enable()
-            if self._encoder_module is not None:
-                self._encoder_module.gradient_checkpointing = True
-                self._encoder_module._gradient_checkpointing_func = functools.partial(
-                    torch_ckpt.checkpoint, use_reentrant=False
-                )
 
         # 5. Spatial pooler + optional Physical Chromophore Branch + dual SafetyHead (always FP32)
         if cfg.pool_mode == "map_gated_spatial":

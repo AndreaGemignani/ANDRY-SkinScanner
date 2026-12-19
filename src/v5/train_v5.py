@@ -720,6 +720,8 @@ def run_training(args):
         del train_loader
         import gc
         gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
         if is_ddp:
             dist.barrier()

@@ -329,6 +329,8 @@ def _get_canonical_circle_mask(h: int, w: int, inner_r: float = 0.90, outer_r: f
     mask[r <= ir] = 1.0
     mask[r >= orad] = 0.0
     mask3 = mask[:, :, None]
+    if len(_CIRCLE_MASK_CACHE) >= 32:
+        _CIRCLE_MASK_CACHE.clear()
     _CIRCLE_MASK_CACHE[key] = mask3
     return mask3
 
@@ -352,6 +354,54 @@ def apply_canonical_circle_mask(
     return Image.fromarray(out, mode="RGB")
 
 
+def is_native_circular_aperture(
+    img: Image.Image,
+    patch_frac: float = 0.12,
+    black_frac_req: float = 0.90,
+    luma_thr: int = 18,
+) -> bool:
+    """
+    True if the image is ALREADY a circular dermoscope field inside a rectangle (e.g. BCN20000):
+    all 4 corner patches (patch_frac of the short side) are >= black_frac_req pitch black.
+    A circle inscribed in a square never reaches these corner patches, so real tissue cannot
+    trigger this; dark lesions in a corner of a full-frame image do not reach 90% pitch black
+    in all 4 corners simultaneously.
+    """
+    arr = np.asarray(img, dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        return False
+    h, w = arr.shape[:2]
+    p = max(4, int(round(min(h, w) * float(patch_frac))))
+    dark = arr[:, :, :3].max(axis=2) <= int(luma_thr)
+    corners = (dark[:p, :p], dark[:p, w - p:], dark[h - p:, :p], dark[h - p:, w - p:])
+    return all(float(c.mean()) >= float(black_frac_req) for c in corners)
+
+
+def standardize_to_circular_aperture(
+    img: Image.Image,
+    inner_r: float = 0.985,
+    outer_r: float = 1.0,
+) -> Tuple[Image.Image, bool]:
+    """
+    Brings every image to the SAME optical format as BCN: circular lens field + black corners.
+
+    - Already circular (BCN-style, black corners): returned UNTOUCHED -> zero information lost.
+    - Rectangular full-frame (VIDIR/MSK/...): center-square on the short side, then keep only the
+      inscribed circle (diameter = short side) and blacken the 4 corners. The feather is only
+      OUTWARD (0.985 -> 1.0), so every pixel inside r<0.985 is preserved exactly.
+    Returns (image, was_native_circular).
+    """
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    if is_native_circular_aperture(img):
+        return img, True
+    w, h = img.size
+    base = min(w, h)
+    x0, y0 = (w - base) // 2, (h - base) // 2
+    sq = img.crop((x0, y0, x0 + base, y0 + base))
+    return apply_canonical_circle_mask(sq, inner_r=inner_r, outer_r=outer_r), False
+
+
 def detect_lesion_roi_box(
     img: Image.Image,
     min_scale: float = 0.38,
@@ -362,8 +412,8 @@ def detect_lesion_roi_box(
     luma_thr: int = 22,
 ) -> Tuple[int, int, int, int]:
     """
-    Fast (<1 ms) deterministic optical lesion ROI locator strictly inside the bright
-    aperture (r <= 0.86) so optical rims, rulers, and corner ink never pull the crop.
+    Fast (<1 ms) deterministic optical lesion ROI locator inside the bright
+    aperture (r <= 0.96) so only the outermost rim / corner ink never pulls the crop.
 
     Computes perceptual melanin + erythema deviation from perilesional healthy skin
     (80th-percentile RGB), finds the robust [5%, 95%] lesion core bounding box, and
@@ -384,7 +434,7 @@ def detect_lesion_roi_box(
     yy, xx = np.ogrid[:proxy_n, :proxy_n]
     c = 0.5 * (proxy_n - 1)
     rad = 0.5 * proxy_n
-    in_circle = (((xx - c) / rad) ** 2 + ((yy - c) / rad) ** 2) <= (0.86 ** 2)
+    in_circle = (((xx - c) / rad) ** 2 + ((yy - c) / rad) ** 2) <= (0.96 ** 2)
     valid = in_circle & (arr.max(axis=2) > float(luma_thr))
 
     r_rng = rng if rng is not None else random
@@ -495,7 +545,7 @@ class DermoscopicTransform:
                     allow_deep_diaphragm_crop=True,
                     deep_min_preserved_ratio=self.cfg.deep_diaphragm_min_preserved_ratio,
                 )
-            return img
+            return self._standardize_aperture(img)
         if self.cfg.enable_border_crop or self.cfg.enable_tight_optical_fov:
             img, _ = safe_dermoscopic_border_crop(
                 img,
@@ -510,16 +560,25 @@ class DermoscopicTransform:
                 power=self.cfg.color_constancy_power,
                 alpha=self.cfg.color_constancy_alpha,
             )
-        return img
+        return self._standardize_aperture(img)
+
+    def _standardize_aperture(self, img: Image.Image) -> Image.Image:
+        """
+        V5.5b optical standardization at BASE level (before any crop/zoom/ROI/D4):
+        native circular fields (BCN) stay untouched; rectangular full-frame images become
+        'BCN-like' (inscribed circle + black corners). Done once so train, eval and TTA agree.
+        """
+        if not self.cfg.enable_canonical_circle_mask:
+            return img
+        out, _ = standardize_to_circular_aperture(
+            img,
+            inner_r=self.cfg.canonical_circle_inner_r,
+            outer_r=self.cfg.canonical_circle_outer_r,
+        )
+        return out
 
     def _finalize_pil(self, sq: Image.Image) -> Image.Image:
-        """Applies canonical soft circular aperture LAST so every view has identical framing."""
-        if self.cfg.enable_canonical_circle_mask:
-            return apply_canonical_circle_mask(
-                sq,
-                inner_r=self.cfg.canonical_circle_inner_r,
-                outer_r=self.cfg.canonical_circle_outer_r,
-            )
+        """Passthrough (V5.5b): the circular aperture is now standardized once in _preprocess_base."""
         return sq
 
     def preprocess_for_visual_audit(self, img: Image.Image) -> Image.Image:

@@ -93,14 +93,14 @@ def get_preset_config(preset: str) -> V5ExperimentConfig:
         return cfg
     if preset == "v5_physics_circle_only":
         # Pure optical-standardization ablation on top of 7B LoRA:
-        # tight optical diaphragm crop + identical soft canonical circular aperture + guided ROI 2nd opinion
+        # tight optical diaphragm crop + BCN-format standardization (native circles untouched, others -> inscribed circle) + guided ROI 2nd opinion at inference only
         cfg = get_preset_config("v5_flagship_ccla_lora")
         cfg.experiment_name = preset
         cfg.image.enable_tight_optical_fov = True
         cfg.image.enable_canonical_circle_mask = True
-        cfg.image.canonical_circle_inner_r = 0.90
-        cfg.image.canonical_circle_outer_r = 0.985
-        cfg.image.roi_train_prob = 0.20
+        cfg.image.canonical_circle_inner_r = 0.985
+        cfg.image.canonical_circle_outer_r = 1.0
+        cfg.image.roi_train_prob = 0.0  # ROI only as inference-time 2nd opinion (d4_4_roi8020)
         cfg.image.eval_tta_mode = "d4_4_roi8020"
         cfg.train.epochs = 5
         return cfg
@@ -115,7 +115,7 @@ def get_preset_config(preset: str) -> V5ExperimentConfig:
         cfg.model.enable_chromophore_branch = True
         cfg.model.chromophore_dim = 256
         cfg.model.chromophore_input_size = 224
-        cfg.model.chromophore_inner_r = 0.88
+        cfg.model.chromophore_inner_r = 0.97
         cfg.model.chromophore_init_gate = 0.25
         cfg.train.epochs = 5
         return cfg
@@ -811,6 +811,15 @@ def run_training(args):
 
         if is_ddp:
             dist.barrier()
+
+    # Close DDP IMMEDIATELY after training: the final TTA/audit below is rank-0 only and takes
+    # ~25 min; leaving other ranks parked in a collective triggers the 480s NCCL watchdog abort.
+    if is_ddp:
+        dist.barrier()
+        dist.destroy_process_group()
+        is_ddp = False
+    if not is_main:
+        return
 
     # Final TTA evaluation + Verifiable Safety Harness + Visual Audit on best checkpoint (rank 0)
     if is_main:

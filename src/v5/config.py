@@ -49,11 +49,13 @@ class ImagePipelineConfig:
     #    safely down to 0.35 ONLY when all 4 outer edges are >=95% pitch black.
     enable_tight_optical_fov: bool = False
     deep_diaphragm_min_preserved_ratio: float = 0.35
-    # 2) Canonical soft-feathered circular mask applied identically to ALL centers LAST
-    #    (eliminates the 44% BCN vs 0% VIDIR/MSK circular-corner hospital shortcut).
+    # 2) Optical standardization to the BCN format (circular lens field + black corners):
+    #    native circular images (BCN) are left UNTOUCHED; rectangular full-frame images are
+    #    center-squared and reduced to their inscribed circle (feather only OUTWARD 0.985->1.0,
+    #    no tissue inside r<0.985 is lost). Applied once at base level, before crops/zoom/ROI.
     enable_canonical_circle_mask: bool = False
-    canonical_circle_inner_r: float = 0.90
-    canonical_circle_outer_r: float = 0.985
+    canonical_circle_inner_r: float = 0.985
+    canonical_circle_outer_r: float = 1.0
     # 3) Guided Lesion ROI zoom (secondary high-magnification opinion with healthy skin margin)
     roi_train_prob: float = 0.0
     roi_min_scale: float = 0.38
@@ -104,7 +106,7 @@ class ModelConfig:
     enable_chromophore_branch: bool = False
     chromophore_dim: int = 256
     chromophore_input_size: int = 224
-    chromophore_inner_r: float = 0.88
+    chromophore_inner_r: float = 0.97
     chromophore_init_gate: float = 0.25
     # ConvNeXtV2 stage unfreezing (1..4; 4 = all 4 stages with stage-wise LLRD)
     convnext_unfreeze_stages: int = 4

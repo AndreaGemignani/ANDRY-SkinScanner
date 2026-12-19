@@ -498,6 +498,8 @@ def test_v55_physics_and_convnext():
         DermoscopicTransform,
         apply_canonical_circle_mask,
         detect_lesion_roi_box,
+        is_native_circular_aperture,
+        standardize_to_circular_aperture,
         get_tta_view_weights,
         safe_dermoscopic_border_crop,
     )
@@ -561,8 +563,34 @@ def test_v55_physics_and_convnext():
     tf_ev = DermoscopicTransform(phys_img_cfg, is_train=False, skip_base_preprocess=True)
     views = tf_ev.build_tta_views(Image.fromarray(arr_tiny), tta_mode="d4_4_roi8020")
     assert len(views) == 6 and all(tuple(v.shape) == (3, 448, 448) for v in views)
-    # Corners of every view must be exact -1.0 (0 RGB in [-1, 1] normalized tensor)
-    assert float(views[0][:, 0, 0].max()) == -1.0 and float(views[4][:, 0, 0].max()) == -1.0
+    # Rectangular full-frame input -> BCN-like circle: global views have exact black corners (-1.0)
+    assert float(views[0][:, 0, 0].max()) == -1.0 and float(views[3][:, 0, 0].max()) == -1.0
+
+    # 3b. BCN-style native circle must be returned BIT-EXACT (no information lost), rectangles get circle
+    arr_bcn = np.zeros((300, 400, 3), dtype=np.uint8)
+    yb, xb = np.ogrid[:300, :400]
+    in_lens = ((xb - 200) ** 2 + (yb - 150) ** 2) <= (150 ** 2)
+    rng_b = np.random.RandomState(0)
+    arr_bcn[in_lens] = rng_b.randint(40, 230, size=(int(in_lens.sum()), 3)).astype(np.uint8)
+    im_bcn = Image.fromarray(arr_bcn, mode="RGB")
+    assert is_native_circular_aperture(im_bcn) is True
+    out_bcn, was_native = standardize_to_circular_aperture(im_bcn)
+    assert was_native is True and np.array_equal(np.asarray(out_bcn), arr_bcn), "BCN circle must stay untouched"
+
+    arr_full = rng_b.randint(40, 230, size=(300, 400, 3)).astype(np.uint8)
+    im_full = Image.fromarray(arr_full, mode="RGB")
+    assert is_native_circular_aperture(im_full) is False
+    out_full, was_native2 = standardize_to_circular_aperture(im_full)
+    o_arr = np.asarray(out_full)
+    assert was_native2 is False and o_arr.shape == (300, 300, 3)
+    assert o_arr[0, 0].max() == 0 and o_arr[0, 299].max() == 0 and o_arr[299, 0].max() == 0 and o_arr[299, 299].max() == 0
+    sq_ref = arr_full[:, 50:350]
+    yy2, xx2 = np.ogrid[:300, :300]
+    r2 = np.sqrt(((xx2 - 149.5) / 150.0) ** 2 + ((yy2 - 149.5) / 150.0) ** 2)
+    keep = r2 < 0.98
+    assert np.array_equal(o_arr[keep], sq_ref[keep]), "Pixels inside r<0.98 must be preserved exactly"
+    # idempotent: a standardized image is now 'native circular' -> second pass is a no-op
+    assert is_native_circular_aperture(out_full) is True
 
     # 4. PhysicalChromophoreBranch numerical safety (normal + all-black + all-white) & gradient flow
     chrom = PhysicalChromophoreBranch(out_dim=64, input_size=64, inner_r=0.88, init_gate=0.25)

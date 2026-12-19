@@ -32,7 +32,7 @@ from .config import CLASS_ORDER, DANGER_INDICES, ImagePipelineConfig, LossConfig
 from .image_pipeline import DermoscopicTransform, get_tta_view_weights
 from .losses import fused_suspicious_logit
 from .metrics_and_calibration import v5_selection_key
-from .model import ANDRYV5Model
+from .model import build_v5_model
 from .train_v5 import (
     DermoscopyDataset,
     detect_precision,
@@ -54,6 +54,8 @@ TTA_VIEW_INDICES: Dict[str, List[int]] = {
     "d4_4_multiscale": [0, 1, 2, 3, 8, 9],
     "d4_4_ms8020": [0, 1, 2, 3, 8, 9],
     "d4_8_ms8020": list(range(10)),
+    "d4_4_roi8020": [0, 1, 2, 3, 8, 9],
+    "d4_8_roi8020": list(range(10)),
 }
 
 
@@ -110,6 +112,7 @@ def run_tta_matrix(
     precision: str = "auto",
     prebaked_cache: bool = False,
     baseline_json: Optional[str] = None,
+    secondary_view: str = "auto",
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -144,19 +147,18 @@ def run_tta_matrix(
     val_df = resolve_image_paths(val_df, images_dir)
     integrity = verify_split_disjointness(train_df, val_df)
 
-    hf_backbone = AutoModel.from_pretrained(
-        mdl_cfg.base_model_id,
-        revision=mdl_cfg.base_model_revision,
-        dtype=autocast_dtype if device.type == "cuda" else torch.float32,
-    )
-    model = ANDRYV5Model(hf_backbone, mdl_cfg, hidden_dim=1152).to(device)
-    if device.type == "cuda" and autocast_dtype in (torch.float16, torch.bfloat16):
-        model.cast_frozen_prefix(autocast_dtype)
+    model = build_v5_model(mdl_cfg, autocast_dtype=autocast_dtype, device=device)
     model.load_trainable_state_dict(ckpt["trainable_state_dict"])
     model.set_eval_mode()
 
+    use_roi = (
+        secondary_view == "guided_roi"
+        or (secondary_view == "auto" and ("roi" in img_cfg.eval_tta_mode or img_cfg.roi_train_prob > 0.0))
+    )
+    pass_mode = "d4_8_roi8020" if use_roi else "d4_8_ms8020"
+
     tf = DermoscopicTransform(img_cfg, is_train=False, skip_base_preprocess=prebaked_cache)
-    ds = DermoscopyDataset(val_df, transform=tf, tta_mode="d4_8_ms8020")
+    ds = DermoscopyDataset(val_df, transform=tf, tta_mode=pass_mode)
     loader_kwargs: Dict[str, Any] = {
         "batch_size": max(1, int(batch_size)),
         "shuffle": False,
@@ -184,7 +186,7 @@ def run_tta_matrix(
         done += B
         if step == 1 or step % 100 == 0 or done == n:
             el = time.perf_counter() - t0
-            print(f"[TTA 10-view pass] {done:5d}/{n} imgs ({done*10} views) | {done/max(el, 1e-3):.1f} img/s", flush=True)
+            print(f"[TTA 10-view pass ({pass_mode})] {done:5d}/{n} imgs ({done*10} views) | {done/max(el, 1e-3):.1f} img/s", flush=True)
 
     # First evaluate d4_4 as default reference baseline unless external --baseline-json is given
     external_baseline = None
@@ -194,7 +196,10 @@ def run_tta_matrix(
         external_baseline = raw_b.get("raw_metrics", raw_b)
 
     pred_dfs: Dict[str, pd.DataFrame] = {}
-    modes_order = ["none", "d4_4", "d4_8", "d4_4_multiscale", "d4_4_ms8020", "d4_8_ms8020"]
+    if use_roi:
+        modes_order = ["none", "d4_4", "d4_8", "d4_4_roi8020", "d4_8_roi8020"]
+    else:
+        modes_order = ["none", "d4_4", "d4_8", "d4_4_multiscale", "d4_4_ms8020", "d4_8_ms8020"]
     for tmode in modes_order:
         pred_dfs[tmode] = _build_pred_df_from_view_logits(
             val_df, all_bin_10, all_aux_10, tmode, aux_alpha=loss_cfg.inference_aux_fusion_alpha
@@ -303,6 +308,7 @@ def parse_args():
     p.add_argument("--precision", default="auto", choices=["auto", "bf16", "fp16", "fp32"])
     p.add_argument("--prebaked-cache", action="store_true")
     p.add_argument("--baseline-json", default=None, help="Optional verification_report.json to compare against")
+    p.add_argument("--secondary-view", default="auto", choices=["auto", "center_zoom", "guided_roi"])
     return p.parse_args()
 
 
@@ -322,4 +328,5 @@ if __name__ == "__main__":
         precision=args.precision,
         prebaked_cache=args.prebaked_cache,
         baseline_json=args.baseline_json,
+        secondary_view=args.secondary_view,
     )

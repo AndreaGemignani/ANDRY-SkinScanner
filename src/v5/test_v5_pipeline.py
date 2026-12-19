@@ -340,7 +340,31 @@ def test_torch_model_and_losses():
     model.load_trainable_state_dict(sd)
     model.set_eval_mode()
     assert model.vision.encoder.training is False
-    print("[PASS] test_torch_model_and_losses (including CCLA + LoRA grad_ckpt + within-center MEL rank)")
+
+    # Verify ANDRYV5Model combined with LoRA + gradient_checkpointing + PhysicalChromophoreBranch
+    mcfg_ch = ModelConfig(
+        last_n_blocks=3,
+        unfreeze_vision_pooler=True,
+        pool_mode="map_gated_spatial",
+        lora_rank=4,
+        gradient_checkpointing=True,
+        enable_chromophore_branch=True,
+        chromophore_dim=32,
+        chromophore_input_size=64,
+    )
+    model_ch = ANDRYV5Model(MockHFModel(), mcfg_ch, hidden_dim=32)
+    pa_ch = model_ch.parameter_audit()
+    assert pa_ch["trainable_chromophore_params"] > 0 and pa_ch["trainable_lora_params"] > 0
+    pgs_ch = build_v5_optimizer_param_groups(model_ch, tcfg)
+    assert any(pg["group_name"].startswith("chromophore") for pg in pgs_ch)
+    model_ch.set_train_mode()
+    out_ch = model_ch(x, return_attention=True)
+    assert out_ch["fused_feature"].shape == (8, 96)  # 32 MAP + 32 Spatial + 32 Chromophore
+    crit(out_ch["binary_logit"], out_ch["aux_logits"], yb, yc, center_index=ci)["loss"].backward()
+    assert model_ch.chromophore_branch.gate.grad is not None
+    model_ch.load_trainable_state_dict(model_ch.trainable_state_dict())
+
+    print("[PASS] test_torch_model_and_losses (including CCLA + LoRA grad_ckpt + chromophore + within-center MEL rank)")
 
 
 def test_multiview_b2_and_verifier():
@@ -460,10 +484,187 @@ def test_multiview_b2_and_verifier():
     print("[PASS] test_multiview_b2_and_verifier")
 
 
+def test_v55_physics_and_convnext():
+    import numpy as np
+    import pandas as pd
+    import torch
+    import torch.nn as nn
+    from types import SimpleNamespace
+    from PIL import Image
+
+    from src.v5.config import CLASS_ORDER, ImagePipelineConfig, ModelConfig, TrainConfig
+    from src.v5.eval_ensemble import blend_predictions_df
+    from src.v5.image_pipeline import (
+        DermoscopicTransform,
+        apply_canonical_circle_mask,
+        detect_lesion_roi_box,
+        get_tta_view_weights,
+        safe_dermoscopic_border_crop,
+    )
+    from src.v5.model import (
+        ANDRYV5ConvNeXtModel,
+        ANDRYV5Model,
+        PhysicalChromophoreBranch,
+        build_v5_optimizer_param_groups,
+    )
+    from src.v5.train_v5 import get_preset_config
+
+    # 1. Deep circular diaphragm fix (CASO A regression test: >60% dead black outer frame)
+    arr_small_circle = np.zeros((256, 256, 3), dtype=np.uint8)
+    yy, xx = np.ogrid[:256, :256]
+    in_c = ((xx - 128) ** 2 + (yy - 128) ** 2) <= (68 ** 2)  # diameter 136px = 53% < 72%
+    arr_small_circle[in_c] = [190, 160, 130]
+    im_sc = Image.fromarray(arr_small_circle, mode="RGB")
+
+    _, did_old = safe_dermoscopic_border_crop(im_sc, allow_deep_diaphragm_crop=False)
+    assert did_old is False, "Legacy 0.72 guard should stay unchanged when allow_deep_diaphragm_crop=False"
+    cropped_new, did_new = safe_dermoscopic_border_crop(im_sc, allow_deep_diaphragm_crop=True)
+    assert did_new is True and cropped_new.size[0] <= 150 and cropped_new.size[1] <= 150, (
+        f"Deep diaphragm crop failed to recover small circle: size={cropped_new.size}"
+    )
+
+    # Safety guard: dark lesion touching ONE side (right half bright skin) must NOT trigger deep crop
+    arr_one_side = np.full((256, 256, 3), 200, dtype=np.uint8)
+    arr_one_side[:, :140] = 0
+    _, did_unsafe = safe_dermoscopic_border_crop(Image.fromarray(arr_one_side), allow_deep_diaphragm_crop=True)
+    assert did_unsafe is False, "Deep diaphragm crop must NOT fire unless all 4 edges are black!"
+
+    # 2. Canonical soft circular mask (identical framing across BCN and VIDIR)
+    im_rect = Image.fromarray(np.full((128, 128, 3), 180, dtype=np.uint8), mode="RGB")
+    im_circ = apply_canonical_circle_mask(im_rect, inner_r=0.90, outer_r=0.985)
+    c_arr = np.asarray(im_circ)
+    assert c_arr[0, 0].max() == 0 and c_arr[0, 127].max() == 0 and c_arr[127, 0].max() == 0 and c_arr[127, 127].max() == 0
+    assert int(c_arr[64, 64, 0]) == 180
+
+    # 3. Guided Lesion ROI locator on tiny off-center lesion (CASO B regression test)
+    arr_tiny = np.full((448, 448, 3), 210, dtype=np.uint8)
+    y4, x4 = np.ogrid[:448, :448]
+    lesion = ((x4 - 145) ** 2 + (y4 - 165) ** 2) <= (22 ** 2)
+    arr_tiny[lesion] = [75, 50, 35]
+    roi_box = detect_lesion_roi_box(Image.fromarray(arr_tiny), min_scale=0.38, max_scale=0.85, margin_factor=1.80)
+    rx0, ry0, rx1, ry1 = roi_box
+    rcx, rcy = 0.5 * (rx0 + rx1), 0.5 * (ry0 + ry1)
+    assert abs(rcx - 145) < 40 and abs(rcy - 165) < 40, f"ROI missed tiny off-center lesion: box={roi_box}"
+    assert (rx1 - rx0) <= int(448 * 0.65), f"ROI did not zoom tightly enough: box={roi_box}"
+
+    # Verify ROI TTA weights & DermoscopicTransform with prebaked_cache + canonical circle
+    for m_name, exp_v in (("d4_4_roi8020", 6), ("d4_8_roi8020", 10)):
+        ws = get_tta_view_weights(m_name)
+        assert len(ws) == exp_v and abs(sum(ws) - 1.0) < 1e-6
+
+    phys_img_cfg = ImagePipelineConfig(
+        enable_tight_optical_fov=True,
+        enable_canonical_circle_mask=True,
+        roi_train_prob=0.5,
+        eval_tta_mode="d4_4_roi8020",
+    )
+    tf_ev = DermoscopicTransform(phys_img_cfg, is_train=False, skip_base_preprocess=True)
+    views = tf_ev.build_tta_views(Image.fromarray(arr_tiny), tta_mode="d4_4_roi8020")
+    assert len(views) == 6 and all(tuple(v.shape) == (3, 448, 448) for v in views)
+    # Corners of every view must be exact -1.0 (0 RGB in [-1, 1] normalized tensor)
+    assert float(views[0][:, 0, 0].max()) == -1.0 and float(views[4][:, 0, 0].max()) == -1.0
+
+    # 4. PhysicalChromophoreBranch numerical safety (normal + all-black + all-white) & gradient flow
+    chrom = PhysicalChromophoreBranch(out_dim=64, input_size=64, inner_r=0.88, init_gate=0.25)
+    x_mix = torch.cat([
+        torch.empty(1, 3, 64, 64).uniform_(-0.8, 0.8),
+        torch.full((1, 3, 64, 64), -1.0),  # all black
+        torch.full((1, 3, 64, 64), 1.0),   # all white
+    ], dim=0)
+    pmaps = chrom.extract_physical_maps(x_mix)
+    assert pmaps.shape == (3, 4, 64, 64) and torch.isfinite(pmaps).all()
+    assert float(pmaps[:, :, 0, 0].abs().max()) == 0.0, "Corner outside inner_r must be exact 0"
+    ch_out = chrom(x_mix)
+    assert ch_out.shape == (3, 64) and torch.isfinite(ch_out).all()
+    ch_out.sum().backward()
+    assert chrom.gate.grad is not None and torch.isfinite(chrom.gate.grad)
+
+    # 5. ANDRYV5ConvNeXtModel continuous CNN wrapper + spatial attention + stage LLRD + chromophore
+    class DummyStage(nn.Module):
+        def __init__(self, in_c, out_c, stride=2):
+            super().__init__()
+            self.conv = nn.Conv2d(in_c, out_c, kernel_size=3, stride=stride, padding=1)
+        def forward(self, x):
+            return self.conv(x)
+
+    class DummyConvNeXtV2(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(hidden_sizes=[16, 24, 32, 48])
+            self.embeddings = nn.Conv2d(3, 16, kernel_size=4, stride=4)
+            self.encoder = nn.Module()
+            self.encoder.stages = nn.ModuleList([
+                DummyStage(16, 16, stride=1),
+                DummyStage(16, 24, stride=2),
+                DummyStage(24, 32, stride=2),
+                DummyStage(32, 48, stride=2),
+            ])
+            self.layernorm = nn.LayerNorm(48)
+
+        def forward(self, pixel_values, return_dict=True):
+            h = self.embeddings(pixel_values)
+            for st in self.encoder.stages:
+                h = st(h)
+            pooled = self.layernorm(h.mean(dim=(-2, -1)))
+            return SimpleNamespace(last_hidden_state=h, pooler_output=pooled)
+
+    cnx_cfg = ModelConfig(
+        backbone_family="convnextv2",
+        pool_mode="map_gated_spatial",
+        enable_chromophore_branch=True,
+        chromophore_dim=32,
+        chromophore_input_size=64,
+        convnext_unfreeze_stages=4,
+        gradient_checkpointing=True,
+    )
+    cnx_model = ANDRYV5ConvNeXtModel(DummyConvNeXtV2(), cnx_cfg)
+    cnx_model.set_train_mode()
+    x_in = torch.randn(2, 3, 128, 128)  # stride 32 -> 4x4 = 16 spatial tokens
+    out_c = cnx_model(x_in, return_attention=True)
+    assert out_c["binary_logit"].shape == (2,) and out_c["aux_logits"].shape == (2, 8)
+    assert out_c["spatial_attention"].shape == (2, 16)
+    assert torch.allclose(out_c["spatial_attention"].sum(dim=1), torch.ones(2), atol=1e-5)
+    (out_c["binary_logit"].sum() + out_c["aux_logits"].sum()).backward()
+    pa = cnx_model.parameter_audit()
+    assert pa["trainable_chromophore_params"] > 0 and pa["trainable_pooler_params"] > 0
+    pgs = build_v5_optimizer_param_groups(cnx_model, TrainConfig(vision_top_lr=1e-4, llrd_decay=0.75))
+    lr_by_grp = {g["group_name"]: g["lr"] for g in pgs}
+    assert "chromophore_wd" in lr_by_grp and "stage_3_wd" in lr_by_grp and "stage_0_wd" in lr_by_grp
+    assert lr_by_grp["stage_3_wd"] > lr_by_grp["stage_2_wd"] > lr_by_grp["stage_1_wd"] > lr_by_grp["stage_0_wd"]
+    sd = cnx_model.trainable_state_dict()
+    cnx_model.load_trainable_state_dict(sd)
+
+    # 6. Presets & Ensemble logit blending alignment check
+    for pname in ("v5_physics_lora", "v5_physics_convnext", "v5_physics_circle_only"):
+        pcfg = get_preset_config(pname)
+        assert pcfg.image.enable_tight_optical_fov is True
+        assert pcfg.image.enable_canonical_circle_mask is True
+        assert pcfg.train.allow_pad_training is False
+        assert pcfg.train.allow_isic2018_val_training is False
+
+    ids = [f"ISIC_{k:04d}" for k in range(20)]
+    base_cols = {
+        "isic_id": ids,
+        "v5_group_id": ids,
+        "class_v3": [CLASS_ORDER[k % 8] for k in range(20)],
+        "target_suspicious": [1 if CLASS_ORDER[k % 8] in ("MEL", "BCC", "AKIEC", "SCC") else 0 for k in range(20)],
+        "z_binary": np.linspace(-2.0, 2.0, 20),
+    }
+    for c in CLASS_ORDER:
+        base_cols[f"z_class_{c}"] = np.zeros(20)
+    df_a = pd.DataFrame(base_cols)
+    df_b = df_a.sample(frac=1.0, random_state=42).reset_index(drop=True)  # shuffled order
+    df_ens = blend_predictions_df(df_a, df_b, weight_a=0.6)
+    assert len(df_ens) == 20 and ((df_ens["p_fused"] > 0.0) & (df_ens["p_fused"] < 1.0)).all()
+
+    print("[PASS] test_v55_physics_and_convnext")
+
+
 if __name__ == "__main__":
     test_v5_clean_splits()
     test_image_and_color_pipeline()
     test_metrics_and_calibration()
     test_torch_model_and_losses()
     test_multiview_b2_and_verifier()
+    test_v55_physics_and_convnext()
     print("\nALL V5 TESTS PASSED!")

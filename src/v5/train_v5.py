@@ -37,6 +37,8 @@ from torch.utils.data import Dataset, DataLoader, DistributedSampler, WeightedRa
 from .config import (
     CENTER_TO_INDEX,
     CLASS_ORDER,
+    CONVNEXTV2_MODEL_ID,
+    CONVNEXTV2_MODEL_REVISION,
     DANGER_INDICES,
     ImagePipelineConfig,
     LossConfig,
@@ -47,7 +49,7 @@ from .config import (
 from .image_pipeline import DermoscopicTransform, aspect_preserving_square, get_tta_view_weights
 from .losses import ANDRYV5Loss, compute_center_prior_deltas, compute_class_priors, fused_suspicious_logit
 from .metrics_and_calibration import evaluate_predictions_df, v5_selection_key
-from .model import ANDRYV5Model, ModelEMA, build_v5_optimizer_param_groups
+from .model import ANDRYV5Model, ModelEMA, build_v5_model, build_v5_optimizer_param_groups
 from .verifier import (
     append_ledger_entry,
     evaluate_with_hard_gates,
@@ -88,6 +90,53 @@ def get_preset_config(preset: str) -> V5ExperimentConfig:
         cfg.model.lora_rank = 8
         cfg.model.lora_alpha = 16.0
         cfg.model.gradient_checkpointing = True
+        return cfg
+    if preset == "v5_physics_circle_only":
+        # Pure optical-standardization ablation on top of 7B LoRA:
+        # tight optical diaphragm crop + identical soft canonical circular aperture + guided ROI 2nd opinion
+        cfg = get_preset_config("v5_flagship_ccla_lora")
+        cfg.experiment_name = preset
+        cfg.image.enable_tight_optical_fov = True
+        cfg.image.enable_canonical_circle_mask = True
+        cfg.image.canonical_circle_inner_r = 0.90
+        cfg.image.canonical_circle_outer_r = 0.985
+        cfg.image.roi_train_prob = 0.20
+        cfg.image.eval_tta_mode = "d4_4_roi8020"
+        cfg.train.epochs = 5
+        return cfg
+    if preset == "v5_physics_lora":
+        # V5.5 FULL PHYSICS VIT FLAGSHIP (MedSigLIP-448 + LoRA rank-8):
+        # 1) Tight optical diaphragm crop (fixes BCN >60% black frames) + Canonical Soft Circular Mask (0% BCN border bias)
+        # 2) Guided Lesion ROI secondary opinion (20% train multi-scale + d4_4_roi8020 / d4_8_roi8020 eval)
+        # 3) Parallel 4-channel Beer-Lambert Chromophore & Micro-Texture CNN Branch (Melanin, Hemoglobin, Blue-White, DoG)
+        # 4) CCLA + Within-Center MEL vs BKL Ranking + strict FP32 head + ModelEMA
+        cfg = get_preset_config("v5_physics_circle_only")
+        cfg.experiment_name = preset
+        cfg.model.enable_chromophore_branch = True
+        cfg.model.chromophore_dim = 256
+        cfg.model.chromophore_input_size = 224
+        cfg.model.chromophore_inner_r = 0.88
+        cfg.model.chromophore_init_gate = 0.25
+        cfg.train.epochs = 5
+        return cfg
+    if preset == "v5_physics_convnext":
+        # V5.5 CONTINUOUS CNN EXPERT (ConvNeXtV2-Base-22k-384 at 448x448, ZERO 14x14 ViT patch cuts!):
+        # Identical V5.5 Optical Circle + Guided ROI + 4-channel Physical Chromophore Branch + CCLA,
+        # designed for both standalone evaluation and ViT + CNN cross-architecture ensemble.
+        cfg = get_preset_config("v5_physics_lora")
+        cfg.experiment_name = preset
+        cfg.model.backbone_family = "convnextv2"
+        cfg.model.base_model_id = CONVNEXTV2_MODEL_ID
+        cfg.model.base_model_revision = CONVNEXTV2_MODEL_REVISION
+        cfg.model.lora_rank = 0
+        cfg.model.convnext_unfreeze_stages = 4
+        cfg.model.gradient_checkpointing = True
+        cfg.train.vision_top_lr = 1e-4
+        cfg.train.pooler_lr = 2e-4
+        cfg.train.head_lr = 3e-4
+        cfg.train.chromophore_lr = 3e-4
+        cfg.train.llrd_decay = 0.75
+        cfg.train.epochs = 6
         return cfg
     if preset == "v5_baseline_pooler":
         # Core V5 upgrade: unfreeze vision.head + gated spatial pool + LLRD + EMA + LogitAdj + MEL Rank + D4 + aspect_crop
@@ -303,6 +352,11 @@ def evaluate_model(
     n = len(val_df)
     all_bin_logits = np.empty(n, dtype=np.float64)
     all_aux_logits = np.empty((n, len(CLASS_ORDER)), dtype=np.float64)
+    has_secondary = tta_mode in ("d4_4_multiscale", "d4_4_ms8020", "d4_8_ms8020", "d4_4_roi8020", "d4_8_roi8020")
+    all_pri_bin = np.empty(n, dtype=np.float64) if has_secondary else None
+    all_pri_aux = np.empty((n, len(CLASS_ORDER)), dtype=np.float64) if has_secondary else None
+    all_sec_bin = np.empty(n, dtype=np.float64) if has_secondary else None
+    all_sec_aux = np.empty((n, len(CLASS_ORDER)), dtype=np.float64) if has_secondary else None
 
     use_amp = device.type == "cuda" and autocast_dtype in (torch.float16, torch.bfloat16)
     for batch in loader:
@@ -314,11 +368,18 @@ def evaluate_model(
         with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=use_amp):
             out = model(x_flat)
 
+        b_views = out["binary_logit"].float().view(B, V)
+        a_views = out["aux_logits"].float().view(B, V, len(CLASS_ORDER))
         # Weighted logit aggregation across TTA views in strict FP32
-        b_log = (out["binary_logit"].float().view(B, V) * w_t.view(1, V)).sum(dim=1).cpu().numpy()
-        a_log = (out["aux_logits"].float().view(B, V, len(CLASS_ORDER)) * w_t.view(1, V, 1)).sum(dim=1).cpu().numpy()
+        b_log = (b_views * w_t.view(1, V)).sum(dim=1).cpu().numpy()
+        a_log = (a_views * w_t.view(1, V, 1)).sum(dim=1).cpu().numpy()
         all_bin_logits[row_idx] = b_log
         all_aux_logits[row_idx] = a_log
+        if has_secondary and V >= 3:
+            all_pri_bin[row_idx] = b_views[:, :-2].mean(dim=1).cpu().numpy()
+            all_pri_aux[row_idx] = a_views[:, :-2, :].mean(dim=1).cpu().numpy()
+            all_sec_bin[row_idx] = b_views[:, -2:].mean(dim=1).cpu().numpy()
+            all_sec_aux[row_idx] = a_views[:, -2:, :].mean(dim=1).cpu().numpy()
 
     # Compute exact probabilities & fused score in FP32
     a_t = torch.from_numpy(all_aux_logits)
@@ -337,6 +398,17 @@ def evaluate_model(
     pred_df["s_aux"] = s_aux
     pred_df["z_fused"] = z_fused
     pred_df["p_fused"] = p_fused
+    if has_secondary and all_pri_bin is not None:
+        z_pri = fused_suspicious_logit(
+            torch.from_numpy(all_pri_bin), torch.from_numpy(all_pri_aux), aux_alpha=loss_cfg.inference_aux_fusion_alpha
+        ).numpy()
+        z_sec = fused_suspicious_logit(
+            torch.from_numpy(all_sec_bin), torch.from_numpy(all_sec_aux), aux_alpha=loss_cfg.inference_aux_fusion_alpha
+        ).numpy()
+        pred_df["z_primary"] = z_pri
+        pred_df["p_primary"] = expit(z_pri)
+        pred_df["z_secondary"] = z_sec
+        pred_df["p_secondary"] = expit(z_sec)
     pred_df["pred_class"] = pred_cls
     for i, c in enumerate(CLASS_ORDER):
         pred_df[f"p_class_{c}"] = q_aux[:, i]
@@ -440,22 +512,14 @@ def run_training(args):
         print(f"Train n={len(train_df)} | Val n={len(val_df) if val_df is not None else 0}")
         print("=" * 78)
 
-    # Load pinned google/medsiglip-448 foundation backbone
-    from transformers import AutoModel
-    hf_backbone = AutoModel.from_pretrained(
-        cfg.model.base_model_id,
-        revision=cfg.model.base_model_revision,
-        dtype=autocast_dtype if device.type == "cuda" else torch.float32,
-    )
-    model = ANDRYV5Model(hf_backbone, cfg.model, hidden_dim=1152).to(device)
-    if device.type == "cuda" and autocast_dtype in (torch.float16, torch.bfloat16):
-        model.cast_frozen_prefix(autocast_dtype)
+    # Load pinned foundation backbone (MedSigLIP-448 ViT or ConvNeXtV2-Base continuous CNN)
+    model = build_v5_model(cfg.model, autocast_dtype=autocast_dtype, device=device)
 
     if is_main:
         paudit = model.parameter_audit()
         print("Parameter audit:", json.dumps(paudit, indent=2))
         assert (not cfg.model.unfreeze_vision_pooler) or paudit["trainable_pooler_params"] > 0, \
-            "CRITICAL: vision.head / post_layernorm failed to unfreeze!"
+            "CRITICAL: vision pooler / post_layernorm failed to unfreeze!"
 
     priors = compute_class_priors(train_df["class_index"].to_numpy()).to(device)
     c_idx_train = np.array([CENTER_TO_INDEX.get(str(c), -1) for c in train_df["center"]], dtype=np.int64)
@@ -786,8 +850,7 @@ def run_training(args):
                                 attn_map_by_id[str(crow["isic_id"])] = out_one["spatial_attention"][0].float().cpu().numpy()
 
                     def _prep_pil(im: Image.Image) -> Image.Image:
-                        base = eval_tf._preprocess_base(im)
-                        return aspect_preserving_square(base, cfg.image.image_size, mode=cfg.image.geometry_mode)
+                        return eval_tf.preprocess_for_visual_audit(im)
 
                     vis_png = export_visual_audit_panel(
                         cases_df=cases_df,
@@ -800,6 +863,16 @@ def run_training(args):
                 except Exception as exc:
                     print(f"[WARN] Visual audit export skipped: {exc}")
 
+            extra_meta = {
+                "best_epoch": best_epoch,
+                "tta_mode": cfg.image.eval_tta_mode,
+                "backbone_family": cfg.model.backbone_family,
+                "canonical_circle_mask": bool(cfg.image.enable_canonical_circle_mask),
+                "chromophore_branch": bool(cfg.model.enable_chromophore_branch),
+            }
+            if getattr(model, "chromophore_branch", None) is not None:
+                extra_meta["chromophore_gate"] = float(model.chromophore_branch.gate.detach().cpu().item())
+
             ledger_out = args.ledger_path or os.path.join(args.out_dir, "ledger.jsonl")
             append_ledger_entry(
                 ledger_path=ledger_out,
@@ -810,7 +883,7 @@ def run_training(args):
                 checkpoint_path=best_path,
                 splits_path=args.splits_csv,
                 visual_audit_path=vis_png,
-                extra={"best_epoch": best_epoch, "tta_mode": cfg.image.eval_tta_mode},
+                extra=extra_meta,
             )
 
             print("=" * 78)
@@ -820,6 +893,8 @@ def run_training(args):
                 f"MEL={tta_m['auc_MEL_vs_lower']:.6f} | Sp95S={tta_m['spec95_simul']:.4f} | "
                 f"Sp98S={tta_m['spec98_simul']:.4f} | Brier={tta_m['brier']:.5f} | NLL={tta_m['log_loss']:.5f}"
             )
+            if "chromophore_gate" in extra_meta:
+                print(f"PhysicalChromophoreBranch learned gate = {extra_meta['chromophore_gate']:.4f}")
             cal_m = ver_report["calibrated_metrics"]
             sc_m = ver_report["center_shortcut_diagnostics"]
             print(
@@ -859,9 +934,10 @@ def run_training(args):
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="ANDRY V5 Dermoscopy-Only Trainer")
+    p = argparse.ArgumentParser(description="ANDRY V5/V5.5 Dermoscopy-Only Trainer")
     p.add_argument("--preset", default="v5_flagship_ccla",
                    choices=["v5_flagship_ccla", "v5_flagship_ccla_lora",
+                            "v5_physics_lora", "v5_physics_convnext", "v5_physics_circle_only",
                             "v5_baseline_pooler", "v5_color_constancy", "v5_color_constancy_full",
                             "v5_pad_edge_geo", "v5_squash_control", "v5_center_balanced",
                             "v5_lora_all27", "v5_last8_pooler"])
@@ -879,7 +955,11 @@ def parse_args():
     p.add_argument(
         "--tta-mode",
         default=None,
-        choices=["none", "d4_4", "d4_8", "d4_4_multiscale", "d4_4_ms8020", "d4_8_ms8020"],
+        choices=[
+            "none", "d4_4", "d4_8",
+            "d4_4_multiscale", "d4_4_ms8020", "d4_8_ms8020",
+            "d4_4_roi8020", "d4_8_roi8020",
+        ],
     )
     p.add_argument("--num-workers", type=int, default=None)
     p.add_argument("--color-constancy-alpha", type=float, default=None)

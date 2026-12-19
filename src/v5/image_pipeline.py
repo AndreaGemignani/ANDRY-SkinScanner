@@ -37,38 +37,46 @@ def safe_dermoscopic_border_crop(
     min_preserved_ratio: float = 0.72,
     black_fraction_req: float = 0.92,
     margin_px: int = 2,
+    allow_deep_diaphragm_crop: bool = False,
+    deep_min_preserved_ratio: float = 0.35,
 ) -> Tuple[Image.Image, bool]:
     """
     Conservatively trims uniform pitch-black perimeter strips (dermoscope frame/vignette).
 
     A border row/column is considered dead frame ONLY if >= `black_fraction_req` of its
     pixels have max(R, G, B) <= `luma_threshold`. This prevents clipping dark melanomas
-    touching an edge against lighter surrounding skin. Never shrinks either axis below
-    `min_preserved_ratio`.
+    touching an edge against lighter surrounding skin.
+
+    When `allow_deep_diaphragm_crop=True` and ALL 4 outer edges are >= 95% pitch black
+    (symmetric optical dermoscope diaphragm, e.g. small-circle BCN frames with >60% dead
+    black pixels), safely allows cropping down to `deep_min_preserved_ratio` (0.35) to
+    recover >2x usable resolution without clipping tissue.
     """
     arr = np.asarray(img, dtype=np.uint8)
     if arr.ndim != 3 or arr.shape[2] < 3:
         return img, False
 
     h, w = arr.shape[:2]
+    eff_luma = max(int(luma_threshold), 18) if allow_deep_diaphragm_crop else int(luma_threshold)
+    eff_req = min(float(black_fraction_req), 0.90) if allow_deep_diaphragm_crop else float(black_fraction_req)
     max_rgb = arr[:, :, :3].max(axis=2)
-    is_black = max_rgb <= luma_threshold
+    is_black = max_rgb <= eff_luma
 
     row_black_frac = is_black.mean(axis=1)
     col_black_frac = is_black.mean(axis=0)
 
     top = 0
-    while top < h and row_black_frac[top] >= black_fraction_req:
+    while top < h and row_black_frac[top] >= eff_req:
         top += 1
     bottom = h - 1
-    while bottom > top and row_black_frac[bottom] >= black_fraction_req:
+    while bottom > top and row_black_frac[bottom] >= eff_req:
         bottom -= 1
 
     left = 0
-    while left < w and col_black_frac[left] >= black_fraction_req:
+    while left < w and col_black_frac[left] >= eff_req:
         left += 1
     right = w - 1
-    while right > left and col_black_frac[right] >= black_fraction_req:
+    while right > left and col_black_frac[right] >= eff_req:
         right -= 1
 
     # Add safety margin back
@@ -80,11 +88,32 @@ def safe_dermoscopic_border_crop(
     new_h = bottom - top + 1
     new_w = right - left + 1
 
+    all4_edges_black = (
+        row_black_frac[0] >= 0.95
+        and row_black_frac[h - 1] >= 0.95
+        and col_black_frac[0] >= 0.95
+        and col_black_frac[w - 1] >= 0.95
+    )
+    eff_min_ratio = (
+        float(deep_min_preserved_ratio)
+        if (allow_deep_diaphragm_crop and all4_edges_black)
+        else float(min_preserved_ratio)
+    )
+
     # Require meaningful trim (>= 2% on at least one axis) and strict safety lower bound
-    if new_h < int(h * min_preserved_ratio) or new_w < int(w * min_preserved_ratio):
+    if new_h < int(h * eff_min_ratio) or new_w < int(w * eff_min_ratio):
         return img, False
     if new_h >= int(h * 0.98) and new_w >= int(w * 0.98):
         return img, False
+
+    # For symmetric deep circular diaphragms, square the crop centered on the bright circle
+    if allow_deep_diaphragm_crop and all4_edges_black:
+        side = min(max(new_w, new_h), min(w, h))
+        cx = 0.5 * (left + right + 1)
+        cy = 0.5 * (top + bottom + 1)
+        sx0 = max(0, min(w - side, int(round(cx - 0.5 * side))))
+        sy0 = max(0, min(h - side, int(round(cy - 0.5 * side))))
+        return img.crop((sx0, sy0, sx0 + side, sy0 + side)), True
 
     return img.crop((left, top, right + 1, bottom + 1)), True
 
@@ -277,6 +306,143 @@ def apply_physical_illuminant_jitter(
     return Image.fromarray(out, mode="RGB")
 
 
+_CIRCLE_MASK_CACHE: dict = {}
+
+
+def _get_canonical_circle_mask(h: int, w: int, inner_r: float = 0.90, outer_r: float = 0.985) -> np.ndarray:
+    """Cached smooth cosine-feathered circular aperture mask in [0, 1], shape (H, W, 1)."""
+    key = (int(h), int(w), round(float(inner_r), 4), round(float(outer_r), 4))
+    cached = _CIRCLE_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    yy, xx = np.ogrid[:h, :w]
+    cy = 0.5 * (h - 1)
+    cx = 0.5 * (w - 1)
+    rad = max(1.0, 0.5 * min(h, w))
+    r = np.sqrt(((xx - cx) / rad) ** 2 + ((yy - cy) / rad) ** 2).astype(np.float32)
+
+    ir = float(inner_r)
+    orad = max(ir + 1e-4, float(outer_r))
+    t = np.clip((r - ir) / (orad - ir), 0.0, 1.0)
+    mask = (0.5 * (1.0 + np.cos(np.pi * t))).astype(np.float32)
+    mask[r <= ir] = 1.0
+    mask[r >= orad] = 0.0
+    mask3 = mask[:, :, None]
+    _CIRCLE_MASK_CACHE[key] = mask3
+    return mask3
+
+
+def apply_canonical_circle_mask(
+    img: Image.Image,
+    inner_r: float = 0.90,
+    outer_r: float = 0.985,
+) -> Image.Image:
+    """
+    Applies an identical soft-feathered circular dermoscope aperture to every image,
+    eliminating inter-center circular-vignette shortcuts (BCN 44% vs VIDIR/MSK 0%)
+    while trimming corner ink/ruler artifacts without hard 1px edge tells.
+    """
+    arr = np.asarray(img, dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        return img
+    h, w = arr.shape[:2]
+    mask = _get_canonical_circle_mask(h, w, inner_r=inner_r, outer_r=outer_r)
+    out = np.clip(arr[:, :, :3] * mask + 0.5, 0.0, 255.0).astype(np.uint8)
+    return Image.fromarray(out, mode="RGB")
+
+
+def detect_lesion_roi_box(
+    img: Image.Image,
+    min_scale: float = 0.38,
+    max_scale: float = 0.85,
+    margin_factor: float = 1.80,
+    jitter: bool = False,
+    rng: Optional[random.Random] = None,
+    luma_thr: int = 22,
+) -> Tuple[int, int, int, int]:
+    """
+    Fast (<1 ms) deterministic optical lesion ROI locator strictly inside the bright
+    aperture (r <= 0.86) so optical rims, rulers, and corner ink never pull the crop.
+
+    Computes perceptual melanin + erythema deviation from perilesional healthy skin
+    (80th-percentile RGB), finds the robust [5%, 95%] lesion core bounding box, and
+    expands it by `margin_factor` to preserve surrounding healthy skin context.
+    """
+    w, h = img.size
+    base = min(w, h)
+    # Work on a centered square matching aspect_crop geometry for clean coordinate mapping
+    sq_x0 = (w - base) // 2
+    sq_y0 = (h - base) // 2
+
+    # Fast 112x112 proxy for vectorized saliency (<0.8 ms)
+    proxy_n = 112
+    sq_crop = img.crop((sq_x0, sq_y0, sq_x0 + base, sq_y0 + base))
+    small = sq_crop.resize((proxy_n, proxy_n), resample=Image.Resampling.BILINEAR)
+    arr = np.asarray(small, dtype=np.float32)
+
+    yy, xx = np.ogrid[:proxy_n, :proxy_n]
+    c = 0.5 * (proxy_n - 1)
+    rad = 0.5 * proxy_n
+    in_circle = (((xx - c) / rad) ** 2 + ((yy - c) / rad) ** 2) <= (0.86 ** 2)
+    valid = in_circle & (arr.max(axis=2) > float(luma_thr))
+
+    r_rng = rng if rng is not None else random
+    fallback_side = max(32, int(round(base * min(max_scale, max(min_scale, 0.72)))))
+
+    if int(valid.sum()) < 64:
+        fx0 = sq_x0 + (base - fallback_side) // 2
+        fy0 = sq_y0 + (base - fallback_side) // 2
+        return (fx0, fy0, fx0 + fallback_side, fy0 + fallback_side)
+
+    skin_rgb = np.percentile(arr[valid], 80.0, axis=0)  # (3,)
+    dr = np.maximum(0.0, skin_rgb[0] - arr[:, :, 0])
+    dg = np.maximum(0.0, skin_rgb[1] - arr[:, :, 1])
+    db = np.maximum(0.0, skin_rgb[2] - arr[:, :, 2])
+    # Extra sensitivity on Green (hemoglobin/erythema) + Blue (melanin/vascular contrast)
+    sal = np.sqrt(dr * dr + 1.3 * dg * dg + 1.1 * db * db)
+    sal_valid = sal[valid]
+
+    peak = float(np.percentile(sal_valid, 99.0))
+    if peak < 12.0:
+        fx0 = sq_x0 + (base - fallback_side) // 2
+        fy0 = sq_y0 + (base - fallback_side) // 2
+        return (fx0, fy0, fx0 + fallback_side, fy0 + fallback_side)
+
+    thr = max(24.0, 0.48 * peak)
+    sel_mask = valid & (sal >= thr)
+    if int(sel_mask.sum()) < 12:
+        q97 = float(np.percentile(sal_valid, 97.0))
+        sel_mask = valid & (sal >= q97)
+
+    ys, xs = np.nonzero(sel_mask)
+    if len(xs) < 4:
+        fx0 = sq_x0 + (base - fallback_side) // 2
+        fy0 = sq_y0 + (base - fallback_side) // 2
+        return (fx0, fy0, fx0 + fallback_side, fy0 + fallback_side)
+
+    x0_p, x1_p = float(np.percentile(xs, 5.0)), float(np.percentile(xs, 95.0))
+    y0_p, y1_p = float(np.percentile(ys, 5.0)), float(np.percentile(ys, 95.0))
+    bw = max(12.0, x1_p - x0_p)
+    bh = max(12.0, y1_p - y0_p)
+
+    scale_frac = (max(bw, bh) * float(margin_factor)) / float(proxy_n)
+    if jitter:
+        scale_frac *= r_rng.uniform(0.92, 1.08)
+    scale_frac = max(float(min_scale), min(float(max_scale), scale_frac))
+
+    side = max(32, min(base, int(round(base * scale_frac))))
+    cx = sq_x0 + (0.5 * (x0_p + x1_p) / float(proxy_n)) * base
+    cy = sq_y0 + (0.5 * (y0_p + y1_p) / float(proxy_n)) * base
+    if jitter:
+        cx += r_rng.uniform(-0.06, 0.06) * side
+        cy += r_rng.uniform(-0.06, 0.06) * side
+
+    rx0 = max(0, min(w - side, int(round(cx - 0.5 * side))))
+    ry0 = max(0, min(h - side, int(round(cy - 0.5 * side))))
+    return (rx0, ry0, rx0 + side, ry0 + side)
+
+
 def pil_to_medsiglip_tensor(img: Image.Image):
     """Exact SigLIP normalization: rescale [0,1], normalize mean=0.5, std=0.5 -> CHW float32."""
     arr = np.asarray(img, dtype=np.float32) * (1.0 / 255.0)
@@ -299,15 +465,15 @@ def get_tta_view_weights(tta_mode: str) -> List[float]:
         return [0.125] * 8
     if tta_mode == "d4_4_multiscale":
         return [1.0 / 6.0] * 6
-    if tta_mode == "d4_4_ms8020":
+    if tta_mode in ("d4_4_ms8020", "d4_4_roi8020"):
         return [0.20, 0.20, 0.20, 0.20, 0.10, 0.10]
-    if tta_mode == "d4_8_ms8020":
+    if tta_mode in ("d4_8_ms8020", "d4_8_roi8020"):
         return [0.10] * 8 + [0.10, 0.10]
     raise ValueError(f"Unknown tta_mode: {tta_mode}")
 
 
 class DermoscopicTransform:
-    """Unified deterministic/stochastic dermoscopic transform for V5 training & eval."""
+    """Unified deterministic/stochastic dermoscopic transform for V5/V5.5 training & eval."""
 
     def __init__(self, cfg: ImagePipelineConfig, is_train: bool = False, skip_base_preprocess: bool = False):
         self.cfg = cfg
@@ -318,12 +484,25 @@ class DermoscopicTransform:
         if img.mode != "RGB":
             img = img.convert("RGB")
         if self.skip_base_preprocess:
+            # Even with prebaked Shades-of-Gray cache (896px), run tight optical diaphragm
+            # crop if enabled so deep small-circle frames (e.g. >60% black) are cleanly fixed
+            # without double-applying color constancy.
+            if self.cfg.enable_tight_optical_fov:
+                img, _ = safe_dermoscopic_border_crop(
+                    img,
+                    luma_threshold=self.cfg.border_luma_threshold,
+                    min_preserved_ratio=self.cfg.border_min_preserved_ratio,
+                    allow_deep_diaphragm_crop=True,
+                    deep_min_preserved_ratio=self.cfg.deep_diaphragm_min_preserved_ratio,
+                )
             return img
-        if self.cfg.enable_border_crop:
+        if self.cfg.enable_border_crop or self.cfg.enable_tight_optical_fov:
             img, _ = safe_dermoscopic_border_crop(
                 img,
                 luma_threshold=self.cfg.border_luma_threshold,
                 min_preserved_ratio=self.cfg.border_min_preserved_ratio,
+                allow_deep_diaphragm_crop=self.cfg.enable_tight_optical_fov,
+                deep_min_preserved_ratio=self.cfg.deep_diaphragm_min_preserved_ratio,
             )
         if self.cfg.color_constancy_alpha > 0.0:
             img = shades_of_gray_color_constancy(
@@ -333,10 +512,36 @@ class DermoscopicTransform:
             )
         return img
 
+    def _finalize_pil(self, sq: Image.Image) -> Image.Image:
+        """Applies canonical soft circular aperture LAST so every view has identical framing."""
+        if self.cfg.enable_canonical_circle_mask:
+            return apply_canonical_circle_mask(
+                sq,
+                inner_r=self.cfg.canonical_circle_inner_r,
+                outer_r=self.cfg.canonical_circle_outer_r,
+            )
+        return sq
+
+    def preprocess_for_visual_audit(self, img: Image.Image) -> Image.Image:
+        """Exact deterministic PIL view fed to the model at eval time (for visual attention panels)."""
+        base = self._preprocess_base(img)
+        sq = aspect_preserving_square(base, self.cfg.image_size, mode=self.cfg.geometry_mode)
+        return self._finalize_pil(sq)
+
     def __call__(self, img: Image.Image):
         img = self._preprocess_base(img)
         if self.is_train:
-            if self.cfg.geometry_mode == "aspect_crop":
+            use_roi = (self.cfg.roi_train_prob > 0.0) and (random.random() < self.cfg.roi_train_prob)
+            if use_roi:
+                box = detect_lesion_roi_box(
+                    img,
+                    min_scale=self.cfg.roi_min_scale,
+                    max_scale=self.cfg.roi_max_scale,
+                    margin_factor=self.cfg.roi_margin_factor,
+                    jitter=True,
+                )
+                sq = img.crop(box).resize((self.cfg.image_size, self.cfg.image_size), resample=Image.Resampling.LANCZOS)
+            elif self.cfg.geometry_mode == "aspect_crop":
                 w, h = img.size
                 box = sample_conservative_rrc_box(
                     w, h,
@@ -359,25 +564,44 @@ class DermoscopicTransform:
                     gamma_delta=self.cfg.illuminant_gamma_delta,
                     contrast_delta=self.cfg.illuminant_contrast_delta,
                 )
+            sq = self._finalize_pil(sq)
             return pil_to_medsiglip_tensor(sq)
         else:
             sq = aspect_preserving_square(img, self.cfg.image_size, mode=self.cfg.geometry_mode)
+            sq = self._finalize_pil(sq)
             return pil_to_medsiglip_tensor(sq)
 
     def build_tta_views(self, img: Image.Image, tta_mode: Optional[str] = None) -> List:
         """Builds deterministic TTA views as a list of MedSigLIP tensors."""
         mode = tta_mode or self.cfg.eval_tta_mode
         base = self._preprocess_base(img)
-        global_sq = aspect_preserving_square(base, self.cfg.image_size, mode=self.cfg.geometry_mode)
+        global_sq = self._finalize_pil(aspect_preserving_square(base, self.cfg.image_size, mode=self.cfg.geometry_mode))
 
         def _center_zoom_pair() -> List[Image.Image]:
             w, h = base.size
             s = max(32, int(round(min(w, h) * self.cfg.multiscale_zoom_ratio)))
             x0, y0 = (w - s) // 2, (h - s) // 2
-            zoom_sq = base.crop((x0, y0, x0 + s, y0 + s)).resize(
-                (self.cfg.image_size, self.cfg.image_size), resample=Image.Resampling.LANCZOS
+            zoom_sq = self._finalize_pil(
+                base.crop((x0, y0, x0 + s, y0 + s)).resize(
+                    (self.cfg.image_size, self.cfg.image_size), resample=Image.Resampling.LANCZOS
+                )
             )
             return [zoom_sq, apply_d4_transform(zoom_sq, 4)]
+
+        def _guided_roi_pair() -> List[Image.Image]:
+            box = detect_lesion_roi_box(
+                base,
+                min_scale=self.cfg.roi_min_scale,
+                max_scale=self.cfg.roi_max_scale,
+                margin_factor=self.cfg.roi_margin_factor,
+                jitter=False,
+            )
+            roi_sq = self._finalize_pil(
+                base.crop(box).resize(
+                    (self.cfg.image_size, self.cfg.image_size), resample=Image.Resampling.LANCZOS
+                )
+            )
+            return [roi_sq, apply_d4_transform(roi_sq, 4)]
 
         if mode == "none":
             views = [global_sq]
@@ -386,11 +610,13 @@ class DermoscopicTransform:
         elif mode == "d4_8":
             views = [apply_d4_transform(global_sq, k) for k in range(8)]
         elif mode in ("d4_4_multiscale", "d4_4_ms8020"):
-            # 4 global D4 views + 2 detail zoom views (center 0.78x) preserving global view
             views = [apply_d4_transform(global_sq, k) for k in (0, 1, 2, 3)] + _center_zoom_pair()
         elif mode == "d4_8_ms8020":
-            # 8 full D4 global views + 2 detail zoom views (center 0.78x)
             views = [apply_d4_transform(global_sq, k) for k in range(8)] + _center_zoom_pair()
+        elif mode == "d4_4_roi8020":
+            views = [apply_d4_transform(global_sq, k) for k in (0, 1, 2, 3)] + _guided_roi_pair()
+        elif mode == "d4_8_roi8020":
+            views = [apply_d4_transform(global_sq, k) for k in range(8)] + _guided_roi_pair()
         else:
             raise ValueError(f"Unknown tta_mode: {mode}")
 

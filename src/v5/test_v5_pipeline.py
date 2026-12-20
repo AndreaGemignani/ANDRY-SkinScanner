@@ -688,6 +688,96 @@ def test_v55_physics_and_convnext():
     print("[PASS] test_v55_physics_and_convnext")
 
 
+def test_v56_clean_presets_and_ddp_ranking():
+    import torch
+    from src.v5.config import LossConfig
+    from src.v5.losses import ANDRYV5Loss
+    from src.v5.metrics_and_calibration import v5_selection_key
+    from src.v5.model import PhysicalChromophoreBranch
+    from src.v5.train_v5 import get_preset_config
+
+    # 1. V5.6 clean presets: NO artificial circle mask, tight_optical_fov=True, full-square chromophores, 4 epochs
+    for pname, exp_family in (("v56_clean_lora", "medsiglip"), ("v56_clean_convnext", "convnextv2")):
+        pcfg = get_preset_config(pname)
+        assert pcfg.model.backbone_family == exp_family
+        assert pcfg.image.enable_tight_optical_fov is True
+        assert pcfg.image.enable_canonical_circle_mask is False
+        assert pcfg.image.roi_train_prob == 0.0
+        assert pcfg.image.eval_tta_mode == "d4_4_roi8020"
+        assert pcfg.model.enable_chromophore_branch is True
+        assert pcfg.model.chromophore_inner_r >= 1.42
+        assert pcfg.train.epochs == 4
+        assert pcfg.train.allow_pad_training is False
+        assert pcfg.train.allow_isic2018_val_training is False
+
+    # 2. Full-square chromophore branch (inner_r=1.45) preserves rectangular corners (nails/acral)
+    chrom_full = PhysicalChromophoreBranch(out_dim=32, input_size=64, inner_r=1.45, init_gate=0.25)
+    assert float(chrom_full.inner_mask.min().item()) == 1.0
+    x_rect = torch.empty(2, 3, 64, 64).uniform_(-0.6, 0.7)
+    pmaps_full = chrom_full.extract_physical_maps(x_rect)
+    assert torch.isfinite(pmaps_full).all() and float(pmaps_full[:, :, 0, 0].abs().max().item()) > 0.0
+
+    # 3. Calibration-aware v5_selection_key prefers ConvNeXtV2 Ep 3 over overfitting Ep 4
+    ep3 = {
+        "worst_danger_auc": 0.91022, "auc_MEL_vs_lower": 0.91022, "roc_auc": 0.93162,
+        "spec98_simul": 0.4872, "average_precision": 0.901, "brier": 0.10246, "log_loss": 0.33490,
+    }
+    ep4_overfit = {
+        "worst_danger_auc": 0.91033, "auc_MEL_vs_lower": 0.91033, "roc_auc": 0.93014,
+        "spec98_simul": 0.4816, "average_precision": 0.900, "brier": 0.10719, "log_loss": 0.36717,
+    }
+    assert v5_selection_key(ep3) > v5_selection_key(ep4_overfit), "Ep 3 must beat overfitting Ep 4"
+
+    # 4. Exact mathematical equivalence: 2-GPU gathered ranking (8+8) == 1-GPU full-batch (16)
+    torch.manual_seed(7)
+    priors = torch.tensor([0.18, 0.50, 0.13, 0.03, 0.10, 0.01, 0.01, 0.04], dtype=torch.float32)
+    lcfg = LossConfig(within_center_mel_rank=True, within_center_rank_mix=0.75, mel_bkl_pair_weight=1.35)
+    crit = ANDRYV5Loss(lcfg, priors)
+    crit.train()
+
+    # Craft 16-sample batch where rank 0 has all MEL of center 2 and rank 1 has all NV of center 2
+    y_full = torch.tensor([0, 1, 0, 4, 1, 2, 0, 1,  1, 0, 4, 1, 1, 0, 1, 4], dtype=torch.long)
+    c_full = torch.tensor([0, 0, 2, 0, 1, 0, 1, 0,  2, 0, 1, 2, 1, 0, 0, 2], dtype=torch.long)
+    z_base = torch.randn(16, dtype=torch.float32)
+
+    z_1gpu = z_base.clone().requires_grad_(True)
+    loss_1gpu, n_pairs_1gpu = crit._mel_pairwise_ranking_loss(z_1gpu, y_full, c_full)
+    loss_1gpu.backward()
+    g_1gpu = z_1gpu.grad.clone()
+
+    # Simulate rank 0 (slice 0:8) and rank 1 (slice 8:16) with detached peers + world_size=2
+    grads_2gpu = []
+    losses_2gpu = []
+    for rank, sl in ((0, slice(0, 8)), (1, slice(8, 16))):
+        z_local = z_base[sl].clone().requires_grad_(True)
+        z_other = z_base[slice(8, 16) if rank == 0 else slice(0, 8)].detach()
+
+        def _fake_gather(zs, yc, ci, _r=rank, _zo=z_other):
+            z_all = torch.cat([zs, _zo], dim=0) if _r == 0 else torch.cat([_zo, zs], dim=0)
+            return z_all, y_full, c_full, 2
+
+        orig_gather = crit._gather_for_ranking
+        crit._gather_for_ranking = _fake_gather
+        try:
+            lr, npairs = crit._mel_pairwise_ranking_loss(z_local, y_full[sl], c_full[sl])
+        finally:
+            crit._gather_for_ranking = orig_gather
+        assert npairs == n_pairs_1gpu
+        losses_2gpu.append(float(lr.detach().item()))
+        lr.backward()
+        grads_2gpu.append(z_local.grad.clone())
+
+    # DDP averages local gradients across ranks: (g_r0_padded + g_r1_padded) / 2 == g_1gpu
+    g_ddp_avg = torch.cat([grads_2gpu[0] * 0.5, grads_2gpu[1] * 0.5], dim=0)
+    assert abs(losses_2gpu[0] - float(loss_1gpu.item())) < 1e-6
+    assert abs(losses_2gpu[1] - float(loss_1gpu.item())) < 1e-6
+    assert torch.allclose(g_ddp_avg, g_1gpu, atol=1e-5, rtol=1e-5), (
+        f"2-GPU gathered ranking grad mismatch: max diff={(g_ddp_avg - g_1gpu).abs().max().item()}"
+    )
+
+    print("[PASS] test_v56_clean_presets_and_ddp_ranking")
+
+
 if __name__ == "__main__":
     test_v5_clean_splits()
     test_image_and_color_pipeline()
@@ -695,4 +785,5 @@ if __name__ == "__main__":
     test_torch_model_and_losses()
     test_multiview_b2_and_verifier()
     test_v55_physics_and_convnext()
+    test_v56_clean_presets_and_ddp_ranking()
     print("\nALL V5 TESTS PASSED!")

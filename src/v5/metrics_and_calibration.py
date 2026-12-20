@@ -286,16 +286,40 @@ def evaluate_predictions_df(
 
 
 def v5_selection_key(metrics: Dict[str, Any]) -> Tuple[float, ...]:
-    """Safety-first lexicographic model/epoch selection key centered on MEL and worst-danger AUC."""
-    def _v(k):
+    """
+    Safety-first model/epoch selection key centered on worst-danger & MEL AUC while
+    protecting against calibration/overfitting blow-up (prevents +0.0001 MEL noise from
+    beating an epoch with meaningfully better AUC, Spec@98%, Brier, and NLL).
+    """
+    def _v(k, default=-1e9):
         val = metrics.get(k, float("nan"))
-        return float(val) if (val is not None and np.isfinite(val)) else -1e9
+        return float(val) if (val is not None and np.isfinite(val)) else default
+
+    worst = _v("worst_danger_auc")
+    mel = _v("auc_MEL_vs_lower")
+    roc = _v("roc_auc")
+    sp98 = _v("spec98_simul", default=0.0)
+    brier = _v("brier", default=1.0)
+    nll = _v("log_loss", default=1.0)
+
+    if worst <= -1e8 or mel <= -1e8 or roc <= -1e8:
+        composite = -1e9
+    else:
+        composite = (
+            0.40 * worst
+            + 0.30 * mel
+            + 0.20 * roc
+            + 0.05 * sp98
+            - 0.15 * brier
+            - 0.04 * nll
+        )
 
     return (
-        _v("worst_danger_auc"),
-        _v("auc_MEL_vs_lower"),
-        _v("spec98_simul"),
-        _v("roc_auc"),
+        composite,
+        worst,
+        mel,
+        sp98,
+        roc,
         _v("average_precision"),
-        -_v("brier"),
+        -brier,
     )

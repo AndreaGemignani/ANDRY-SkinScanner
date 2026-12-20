@@ -139,6 +139,45 @@ def get_preset_config(preset: str) -> V5ExperimentConfig:
         cfg.train.llrd_decay = 0.75
         cfg.train.epochs = 6
         return cfg
+    if preset == "v56_clean_lora":
+        # V5.6 CLEAN PHYSICS VIT (MedSigLIP-448 LoRA rank-8):
+        # Keeps tight_optical_fov (fixes dead black BCN small circles) + 4ch Beer-Lambert Chromophore
+        # & DoG branch over FULL square (inner_r=1.45 -> 0% corner clipping on BCN nails/acral!) +
+        # inference-only ROI 2nd opinion (d4_4_roi8020) + 4-epoch cosine schedule + DDP-gathered MEL rank.
+        # Disables artificial canonical circle mask (proven -0.08..-0.11 regression on BCN site=MISSING).
+        cfg = get_preset_config("v5_flagship_ccla_lora")
+        cfg.experiment_name = preset
+        cfg.image.enable_tight_optical_fov = True
+        cfg.image.enable_canonical_circle_mask = False
+        cfg.image.roi_train_prob = 0.0
+        cfg.image.eval_tta_mode = "d4_4_roi8020"
+        cfg.model.enable_chromophore_branch = True
+        cfg.model.chromophore_dim = 256
+        cfg.model.chromophore_input_size = 224
+        cfg.model.chromophore_inner_r = 1.45  # > sqrt(2): full square; bright_tissue still excludes black BCN rims
+        cfg.model.chromophore_init_gate = 0.25
+        cfg.train.epochs = 4
+        return cfg
+    if preset == "v56_clean_convnext":
+        # V5.6 CLEAN CONTINUOUS CNN (ConvNeXtV2-Base-22k-384 at 448x448, ZERO 14x14 ViT patch cuts):
+        # Removes artificial circle mask that cost -0.105 on BCN site=MISSING (nails/acral) in Run 2,
+        # while keeping tight_optical_fov, full-square 4ch Chromophore branch, inference-only ROI 2nd
+        # opinion, 4-epoch cosine schedule (avoids Ep 5-6 overfitting), and DDP-gathered MEL ranking.
+        cfg = get_preset_config("v56_clean_lora")
+        cfg.experiment_name = preset
+        cfg.model.backbone_family = "convnextv2"
+        cfg.model.base_model_id = CONVNEXTV2_MODEL_ID
+        cfg.model.base_model_revision = CONVNEXTV2_MODEL_REVISION
+        cfg.model.lora_rank = 0
+        cfg.model.convnext_unfreeze_stages = 4
+        cfg.model.gradient_checkpointing = True
+        cfg.train.vision_top_lr = 1e-4
+        cfg.train.pooler_lr = 2e-4
+        cfg.train.head_lr = 3e-4
+        cfg.train.chromophore_lr = 3e-4
+        cfg.train.llrd_decay = 0.75
+        cfg.train.epochs = 4
+        return cfg
     if preset == "v5_baseline_pooler":
         # Core V5 upgrade: unfreeze vision.head + gated spatial pool + LLRD + EMA + LogitAdj + MEL Rank + D4 + aspect_crop
         return cfg
@@ -187,9 +226,13 @@ def init_distributed() -> Tuple[bool, int, int, int]:
         backend = "nccl" if torch.cuda.is_available() else "gloo"
         # 120-min collective timeout: rank 0 alone validates (10k imgs on LOCO ~15-25 min) while
         # other ranks wait at the barrier; default 10 min killed the LOCO run on Kaggle.
+        init_kwargs = {"backend": backend, "timeout": timedelta(minutes=120)}
         if torch.cuda.is_available():
             torch.cuda.set_device(local_rank)
-        dist.init_process_group(backend=backend, timeout=timedelta(minutes=120))
+            import inspect
+            if "device_id" in inspect.signature(dist.init_process_group).parameters:
+                init_kwargs["device_id"] = torch.device(f"cuda:{local_rank}")
+        dist.init_process_group(**init_kwargs)
         return True, rank, world_size, local_rank
     return False, 0, 1, 0
 
@@ -952,9 +995,10 @@ def run_training(args):
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="ANDRY V5/V5.5 Dermoscopy-Only Trainer")
+    p = argparse.ArgumentParser(description="ANDRY V5/V5.6 Dermoscopy-Only Trainer")
     p.add_argument("--preset", default="v5_flagship_ccla",
                    choices=["v5_flagship_ccla", "v5_flagship_ccla_lora",
+                            "v56_clean_lora", "v56_clean_convnext",
                             "v5_physics_lora", "v5_physics_convnext", "v5_physics_circle_only",
                             "v5_baseline_pooler", "v5_color_constancy", "v5_color_constancy_full",
                             "v5_pad_edge_geo", "v5_squash_control", "v5_center_balanced",

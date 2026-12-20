@@ -16,6 +16,7 @@ from typing import Dict, Optional, Tuple
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -119,50 +120,93 @@ class ANDRYV5Loss(nn.Module):
         self.bkl_idx = CLASS_TO_INDEX["BKL"]
         self.df_idx = CLASS_TO_INDEX["DF"]
 
+    def _gather_for_ranking(
+        self,
+        z_score: torch.Tensor,
+        y_class: torch.Tensor,
+        center_index: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], int]:
+        """
+        In multi-GPU DDP (e.g. 2xT4 with micro_batch=8/GPU), gathers logits & labels across
+        all ranks so pairwise within-center MEL ranking sees the full cross-GPU batch (16)
+        just like single-GPU L4 — zero extra VRAM and zero backward collective deadlock.
+        """
+        if not (self.training and dist.is_available() and dist.is_initialized()):
+            return z_score, y_class, center_index, 1
+        world_size = dist.get_world_size()
+        if world_size <= 1:
+            return z_score, y_class, center_index, 1
+        rank = dist.get_rank()
+
+        with torch.no_grad():
+            z_list = [torch.empty_like(z_score) for _ in range(world_size)]
+            y_list = [torch.empty_like(y_class) for _ in range(world_size)]
+            dist.all_gather(z_list, z_score.detach().contiguous())
+            dist.all_gather(y_list, y_class.contiguous())
+            c_all: Optional[torch.Tensor] = None
+            if center_index is not None:
+                c_list = [torch.empty_like(center_index) for _ in range(world_size)]
+                dist.all_gather(c_list, center_index.contiguous())
+                c_all = torch.cat(c_list, dim=0)
+
+        # Keep live gradient strictly on this rank's slice; peers are detached.
+        z_list[rank] = z_score
+        return torch.cat(z_list, dim=0), torch.cat(y_list, dim=0), c_all, world_size
+
     def _mel_pairwise_ranking_loss(
         self,
         z_score: torch.Tensor,
         y_class: torch.Tensor,
         center_index: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, int]:
-        mel_mask = y_class == MEL_INDEX
+        z_all, y_all, c_all, world_size = self._gather_for_ranking(z_score, y_class, center_index)
+
+        mel_mask = y_all == MEL_INDEX
         low_mask = (
-            (y_class == LOWER_INDICES[0])
-            | (y_class == LOWER_INDICES[1])
-            | (y_class == LOWER_INDICES[2])
-            | (y_class == LOWER_INDICES[3])
+            (y_all == LOWER_INDICES[0])
+            | (y_all == LOWER_INDICES[1])
+            | (y_all == LOWER_INDICES[2])
+            | (y_all == LOWER_INDICES[3])
         )
         n_mel = int(mel_mask.sum().item())
         n_low = int(low_mask.sum().item())
         if n_mel == 0 or n_low == 0:
             return z_score.sum() * 0.0, 0
 
-        z_mel = z_score[mel_mask]  # (P,)
-        z_low = z_score[low_mask]  # (N,)
+        z_mel = z_all[mel_mask]  # (P,)
+        z_low = z_all[low_mask]  # (N,)
         # Pairwise diff: z_neg - z_mel -> shape (P, N); we want z_mel > z_neg
         diff = z_low.unsqueeze(0) - z_mel.unsqueeze(1) + float(self.cfg.mel_rank_margin)
         pair_loss = F.softplus(diff)
 
         w_neg = torch.ones_like(z_low)
         if self.cfg.mel_bkl_pair_weight != 1.0:
-            low_cls = y_class[low_mask]
+            low_cls = y_all[low_mask]
             hard_neg = (low_cls == self.bkl_idx) | (low_cls == self.df_idx)
             w_neg = torch.where(hard_neg, w_neg * float(self.cfg.mel_bkl_pair_weight), w_neg)
         w_mat = w_neg.unsqueeze(0).expand_as(pair_loss)
         global_loss = (pair_loss * w_mat).sum() / torch.clamp(w_mat.sum(), min=1.0)
 
-        if self.cfg.within_center_mel_rank and center_index is not None:
-            c_mel = center_index[mel_mask]
-            c_low = center_index[low_mask]
+        loss = global_loss
+        n_pairs = n_mel * n_low
+        if self.cfg.within_center_mel_rank and c_all is not None:
+            c_mel = c_all[mel_mask]
+            c_low = c_all[low_mask]
             same_c = (c_mel.unsqueeze(1) == c_low.unsqueeze(0)) & (c_mel.unsqueeze(1) >= 0)
             if bool(same_c.any().item()):
                 w_same = w_mat * same_c.float()
                 within_loss = (pair_loss * w_same).sum() / torch.clamp(w_same.sum(), min=1.0)
                 mix = float(np.clip(self.cfg.within_center_rank_mix, 0.0, 1.0))
                 loss = mix * within_loss + (1.0 - mix) * global_loss
-                return loss, int(same_c.sum().item())
+                n_pairs = int(same_c.sum().item())
 
-        return global_loss, n_mel * n_low
+        if world_size > 1:
+            # Straight-through gradient scale: preserves exact logged scalar loss while scaling
+            # local rank gradient by world_size so DDP's 1/world_size average matches full-batch.
+            ws = float(world_size)
+            loss = loss * ws - (loss * (ws - 1.0)).detach()
+
+        return loss, n_pairs
 
     def forward(
         self,

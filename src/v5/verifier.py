@@ -67,6 +67,18 @@ V3B_OOF_FUS50_TEMP_BASELINE: Dict[str, float] = {
     "bcn_vidir_nv_ratio": 8.53,
 }
 
+# Verified V5.6 zero-shot cross-hospital LOCO VIDIR reference (n=10,015 Vienna unseen, commit 4dce03f)
+V56_LOCO_VIDIR_CONVNEXT_BASELINE: Dict[str, float] = {
+    "roc_auc": 0.91281,
+    "auc_MEL_vs_lower": 0.88395,
+    "worst_danger_auc": 0.88395,
+    "spec98_simul": 0.2124,
+    "brier": 0.08064,
+    "log_loss": 0.27078,
+    "ece_15_bins": 0.0150,
+    "bcn_vidir_nv_ratio": float("nan"),
+}
+
 
 def sha256_file(path: Optional[str]) -> Optional[str]:
     if not path or not os.path.isfile(path):
@@ -152,7 +164,7 @@ def compute_center_shortcut_diagnostics(
     prob_col: str = "p_fused",
     target_sens: float = 0.98,
 ) -> Dict[str, Any]:
-    """Quantifies inter-center score bias (BCN vs VIDIR NV median ratio) and worst-center MEL sens."""
+    """Quantifies inter-center score bias (raw + histopathology-only BCN/VIDIR NV ratio) and worst-center MEL sens."""
     if "center" not in df.columns:
         return {"available": False}
     y = df["target_suspicious"].to_numpy(dtype=np.int8)
@@ -161,8 +173,10 @@ def compute_center_shortcut_diagnostics(
 
     per_center: Dict[str, Dict[str, Any]] = {}
     nv_medians: Dict[str, float] = {}
+    nv_histo_medians: Dict[str, float] = {}
     mel_sens_vals: List[float] = []
 
+    has_ct = "diagnosis_confirm_type" in df.columns
     for cname, g in df.groupby("center"):
         gp = g[prob_col].to_numpy(dtype=np.float64)
         gcls = g["class_v3"].to_numpy()
@@ -172,6 +186,13 @@ def compute_center_shortcut_diagnostics(
         nv_med = float(np.median(nv)) if len(nv) > 0 else float("nan")
         mel_sens = float(np.mean(mel >= thr_glob)) if len(mel) > 0 else float("nan")
         fp_rate_low = float(np.mean(low >= thr_glob)) if len(low) > 0 else float("nan")
+        nv_h_med = float("nan")
+        if has_ct:
+            gct = g["diagnosis_confirm_type"].fillna("").astype(str).to_numpy()
+            nv_h = gp[(gcls == "NV") & (gct == "histopathology")]
+            if len(nv_h) > 0:
+                nv_h_med = float(np.median(nv_h))
+                nv_histo_medians[str(cname)] = nv_h_med
         if np.isfinite(nv_med):
             nv_medians[str(cname)] = nv_med
         if np.isfinite(mel_sens):
@@ -179,6 +200,7 @@ def compute_center_shortcut_diagnostics(
         per_center[str(cname)] = {
             "n": int(len(g)),
             "nv_median_score": nv_med,
+            "nv_histo_median_score": nv_h_med,
             "mel_sens_at_global98_thr": mel_sens,
             "lower_fp_rate_at_global98_thr": fp_rate_low,
         }
@@ -187,10 +209,15 @@ def compute_center_shortcut_diagnostics(
     if "BCN" in nv_medians and "VIDIR" in nv_medians:
         bcn_vidir_ratio = float(nv_medians["BCN"] / max(nv_medians["VIDIR"], 1e-6))
 
+    bcn_vidir_histo_ratio = float("nan")
+    if "BCN" in nv_histo_medians and "VIDIR" in nv_histo_medians:
+        bcn_vidir_histo_ratio = float(nv_histo_medians["BCN"] / max(nv_histo_medians["VIDIR"], 1e-6))
+
     return {
         "available": True,
         "global98_threshold": float(thr_glob),
         "bcn_vidir_nv_median_ratio": bcn_vidir_ratio,
+        "bcn_vidir_nv_histo_median_ratio": bcn_vidir_histo_ratio,
         "worst_center_mel_sens_at_global98": float(min(mel_sens_vals)) if mel_sens_vals else float("nan"),
         "per_center": per_center,
     }

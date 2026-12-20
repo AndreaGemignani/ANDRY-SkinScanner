@@ -306,6 +306,97 @@ def apply_physical_illuminant_jitter(
     return Image.fromarray(out, mode="RGB")
 
 
+def apply_synthetic_dermoscopic_artifacts(
+    img: Image.Image,
+    ruler_p: float = 0.30,
+    corner_vignette_p: float = 0.25,
+    hair_p: float = 0.20,
+    rng: Optional[random.Random] = None,
+) -> Image.Image:
+    """
+    V5.7 Training-only dermoscopic artifact immunization (breaks visual shortcuts observed
+    in V5.6 30-case attention audit: MedSigLIP ruler fixation, ConvNeXtV2 4-corner sinks):
+      1. Synthetic peripheral ruler scale ticks along a random edge (never occludes lesion center).
+      2. Random soft corner vignette darkening (breaks BCN circular corner shortcut).
+      3. Thin synthetic hair strands (1-2px curved arcs, zero blur).
+    """
+    from PIL import ImageDraw
+
+    r = rng if rng is not None else random
+    do_ruler = (ruler_p > 0.0) and (r.random() < ruler_p)
+    do_corner = (corner_vignette_p > 0.0) and (r.random() < corner_vignette_p)
+    do_hair = (hair_p > 0.0) and (r.random() < hair_p)
+    if not (do_ruler or do_corner or do_hair):
+        return img
+
+    out = img.copy()
+    w, h = out.size
+    side = min(w, h)
+
+    if do_ruler:
+        draw = ImageDraw.Draw(out)
+        edge = r.choice(("top", "bottom", "left", "right"))
+        # Subtle dark/gray ink ticks strictly within outer 7-11% border margin
+        tick_shade = r.randint(25, 95)
+        col = (tick_shade, tick_shade, tick_shade)
+        margin = int(round(side * r.uniform(0.03, 0.07)))
+        minor_len = max(4, int(round(side * r.uniform(0.018, 0.032))))
+        major_len = int(round(minor_len * 1.7))
+        step = max(6, int(round(side * r.uniform(0.022, 0.042))))
+        span_start = int(round(side * r.uniform(0.08, 0.22)))
+        span_end = int(round(side * r.uniform(0.78, 0.92)))
+        lw = 1 if side < 320 else r.choice((1, 2))
+
+        if edge in ("top", "bottom"):
+            y0 = margin if edge == "top" else (h - 1 - margin)
+            sgn = 1 if edge == "top" else -1
+            draw.line([(span_start, y0), (span_end, y0)], fill=col, width=lw)
+            for k, x in enumerate(range(span_start, span_end + 1, step)):
+                tlen = major_len if (k % 5 == 0) else minor_len
+                draw.line([(x, y0), (x, y0 + sgn * tlen)], fill=col, width=lw)
+        else:
+            x0 = margin if edge == "left" else (w - 1 - margin)
+            sgn = 1 if edge == "left" else -1
+            draw.line([(x0, span_start), (x0, span_end)], fill=col, width=lw)
+            for k, y in enumerate(range(span_start, span_end + 1, step)):
+                tlen = major_len if (k % 5 == 0) else minor_len
+                draw.line([(x0, y), (x0 + sgn * tlen, y)], fill=col, width=lw)
+
+    if do_hair:
+        draw = ImageDraw.Draw(out)
+        n_hairs = r.randint(2, 5)
+        for _ in range(n_hairs):
+            # Pick two points on different image borders and curve softly via quadratic Bezier
+            x0, y0 = r.uniform(0, w - 1), r.uniform(0, h - 1)
+            angle = r.uniform(0.0, 2.0 * math.pi)
+            length = side * r.uniform(0.25, 0.75)
+            x2 = max(0.0, min(w - 1.0, x0 + math.cos(angle) * length))
+            y2 = max(0.0, min(h - 1.0, y0 + math.sin(angle) * length))
+            mx = 0.5 * (x0 + x2) + r.uniform(-0.12, 0.12) * side
+            my = 0.5 * (y0 + y2) + r.uniform(-0.12, 0.12) * side
+            pts = []
+            for t_i in range(9):
+                t = t_i / 8.0
+                px = (1 - t) ** 2 * x0 + 2 * (1 - t) * t * mx + t ** 2 * x2
+                py = (1 - t) ** 2 * y0 + 2 * (1 - t) * t * my + t ** 2 * y2
+                pts.append((px, py))
+            shade = r.randint(20, 75)
+            col = (shade + r.randint(0, 18), shade + r.randint(0, 10), shade)
+            draw.line(pts, fill=col, width=r.choice((1, 2)))
+
+    if do_corner:
+        arr = np.asarray(out, dtype=np.float32)
+        inner_r = r.uniform(0.86, 0.98)
+        outer_r = min(1.38, inner_r + r.uniform(0.08, 0.22))
+        min_gain = r.uniform(0.0, 0.40)  # 0.0 = black corner, >0 = soft dark vignette
+        mask = _get_canonical_circle_mask(h, w, inner_r=inner_r, outer_r=outer_r)
+        gain = min_gain + (1.0 - min_gain) * mask
+        arr = np.clip(arr * gain + 0.5, 0.0, 255.0).astype(np.uint8)
+        out = Image.fromarray(arr, mode="RGB")
+
+    return out
+
+
 _CIRCLE_MASK_CACHE: dict = {}
 
 
@@ -622,6 +713,13 @@ class DermoscopicTransform:
                     channel_gain_delta=self.cfg.illuminant_channel_gain_delta,
                     gamma_delta=self.cfg.illuminant_gamma_delta,
                     contrast_delta=self.cfg.illuminant_contrast_delta,
+                )
+            if self.cfg.enable_artifact_aug:
+                sq = apply_synthetic_dermoscopic_artifacts(
+                    sq,
+                    ruler_p=self.cfg.artifact_ruler_p,
+                    corner_vignette_p=self.cfg.artifact_corner_vignette_p,
+                    hair_p=self.cfg.artifact_hair_p,
                 )
             sq = self._finalize_pil(sq)
             return pil_to_medsiglip_tensor(sq)

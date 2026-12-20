@@ -41,6 +41,8 @@ from .config import (
     CONVNEXTV2_MODEL_ID,
     CONVNEXTV2_MODEL_REVISION,
     DANGER_INDICES,
+    SUBDOMAIN_ORDER,
+    SUBDOMAIN_TO_INDEX,
     ImagePipelineConfig,
     LossConfig,
     ModelConfig,
@@ -48,10 +50,18 @@ from .config import (
     V5ExperimentConfig,
 )
 from .image_pipeline import DermoscopicTransform, aspect_preserving_square, get_tta_view_weights
-from .losses import ANDRYV5Loss, compute_center_prior_deltas, compute_class_priors, fused_suspicious_logit
+from .losses import (
+    ANDRYV5Loss,
+    compute_center_prior_deltas,
+    compute_class_priors,
+    confirm_flag_from_meta,
+    fused_suspicious_logit,
+    subdomain_name_from_meta,
+)
 from .metrics_and_calibration import evaluate_predictions_df, v5_selection_key
 from .model import ANDRYV5Model, ModelEMA, build_v5_model, build_v5_optimizer_param_groups
 from .verifier import (
+    V56_LOCO_VIDIR_CONVNEXT_BASELINE,
     append_ledger_entry,
     evaluate_with_hard_gates,
     export_visual_audit_panel,
@@ -178,6 +188,61 @@ def get_preset_config(preset: str) -> V5ExperimentConfig:
         cfg.train.llrd_decay = 0.75
         cfg.train.epochs = 4
         return cfg
+    if preset == "v57_lora":
+        # V5.7 OOD-HARDENED VIT (MedSigLIP-448 LoRA rank-8):
+        # Grounded in V5.6 Run 2 mechanistic audit:
+        # 1) Sub-domain CCLA (center x histo vs non-histo, clip=1.15) fixes VIDIR_HISTO upward logit bias
+        #    and focuses within-center MEL ranking 3x more on biopsied NV/BKL vs MoleMax serial NV.
+        # 2) Training-only synthetic dermoscopic artifacts (rulers, soft corners, hairs) + stronger
+        #    physical illuminant jitter break ViT ruler fixation and improve OOD MEL_vs_BKL transfer.
+        # 3) Soft border attention penalty (0.05) discourages perimeter/corner attention sinks.
+        cfg = get_preset_config("v56_clean_lora")
+        cfg.experiment_name = preset
+        cfg.image.enable_artifact_aug = True
+        cfg.image.artifact_ruler_p = 0.30
+        cfg.image.artifact_corner_vignette_p = 0.25
+        cfg.image.artifact_hair_p = 0.20
+        cfg.image.illuminant_jitter_p = 0.70
+        cfg.image.illuminant_channel_gain_delta = 0.05
+        cfg.image.illuminant_gamma_delta = 0.09
+        cfg.image.illuminant_contrast_delta = 0.09
+        cfg.loss.use_subdomain_ccla = True
+        cfg.loss.subdomain_delta_clip = 1.15
+        cfg.loss.histo_neg_rank_weight = 1.50
+        cfg.loss.serial_neg_rank_weight = 0.50
+        cfg.loss.border_attn_penalty_weight = 0.05
+        cfg.train.epochs = 4
+        return cfg
+    if preset == "v57_convnext":
+        # V5.7 OOD-HARDENED CONTINUOUS CNN (ConvNeXtV2-Base-22k-384 at 448x448):
+        # Directly addresses V5.6 ConvNeXtV2 Ep 2->4 overfitting (LOCO MEL 0.8809->0.8534),
+        # 4-corner attention sinks, and MoleMax sub-domain confounding:
+        # 1) Freeze embeddings + stage 0 (`convnext_unfreeze_stages=3`) + DropPath 0.25 + lower LRs
+        #    (vision_top=5e-5, llrd=0.70, wd=0.08, head_dropout=0.30) to prevent hospital overfitting.
+        # 2) Stronger physical illuminant/contrast jitter + synthetic ruler/corner/hair immunization.
+        # 3) Sub-domain CCLA + 3x histopathology-weighted within-center MEL rank + border attn penalty.
+        cfg = get_preset_config("v57_lora")
+        cfg.experiment_name = preset
+        cfg.model.backbone_family = "convnextv2"
+        cfg.model.base_model_id = CONVNEXTV2_MODEL_ID
+        cfg.model.base_model_revision = CONVNEXTV2_MODEL_REVISION
+        cfg.model.lora_rank = 0
+        cfg.model.convnext_unfreeze_stages = 3
+        cfg.model.convnext_drop_path_rate = 0.25
+        cfg.model.head_dropout = 0.30
+        cfg.model.gradient_checkpointing = True
+        cfg.image.illuminant_jitter_p = 0.70
+        cfg.image.illuminant_channel_gain_delta = 0.06
+        cfg.image.illuminant_gamma_delta = 0.10
+        cfg.image.illuminant_contrast_delta = 0.10
+        cfg.train.vision_top_lr = 5e-5
+        cfg.train.pooler_lr = 1e-4
+        cfg.train.head_lr = 2e-4
+        cfg.train.chromophore_lr = 2e-4
+        cfg.train.llrd_decay = 0.70
+        cfg.train.weight_decay_2d = 0.08
+        cfg.train.epochs = 4
+        return cfg
     if preset == "v5_baseline_pooler":
         # Core V5 upgrade: unfreeze vision.head + gated spatial pool + LLRD + EMA + LogitAdj + MEL Rank + D4 + aspect_crop
         return cfg
@@ -293,11 +358,19 @@ class DermoscopyDataset(Dataset):
 
         c_name = str(row["center"]) if "center" in self.df.columns else ""
         c_idx = CENTER_TO_INDEX.get(c_name, -1)
+        ct_raw = ""
+        if "diagnosis_confirm_type" in self.df.columns:
+            val_ct = row["diagnosis_confirm_type"]
+            ct_raw = "" if pd.isna(val_ct) else str(val_ct)
+        sd_idx = SUBDOMAIN_TO_INDEX.get(subdomain_name_from_meta(c_name, ct_raw), -1)
+        c_flag = confirm_flag_from_meta(ct_raw)
         return {
             "pixel_values": pixel_values,
             "target_suspicious": torch.tensor(int(row["target_suspicious"]), dtype=torch.float32),
             "class_index": torch.tensor(int(row["class_index"]), dtype=torch.long),
             "center_index": torch.tensor(int(c_idx), dtype=torch.long),
+            "subdomain_index": torch.tensor(int(sd_idx), dtype=torch.long),
+            "confirm_flag": torch.tensor(int(c_flag), dtype=torch.long),
             "row_index": int(idx),
         }
 
@@ -568,14 +641,35 @@ def run_training(args):
             "CRITICAL: vision pooler / post_layernorm failed to unfreeze!"
 
     priors = compute_class_priors(train_df["class_index"].to_numpy()).to(device)
-    c_idx_train = np.array([CENTER_TO_INDEX.get(str(c), -1) for c in train_df["center"]], dtype=np.int64)
-    center_deltas = compute_center_prior_deltas(train_df["target_suspicious"].to_numpy(), c_idx_train).to(device)
-    if is_main and cfg.loss.site_prior_tau > 0.0:
-        print(
-            f"CCLA active (site_prior_tau={cfg.loss.site_prior_tau:.2f}, "
-            f"within_center_rank={cfg.loss.within_center_mel_rank}) | "
-            f"center_deltas(BCN,VIDIR,MSK)={center_deltas.detach().cpu().numpy().round(3).tolist()}"
+    if cfg.loss.use_subdomain_ccla:
+        has_ct = "diagnosis_confirm_type" in train_df.columns
+        ct_vals = train_df["diagnosis_confirm_type"].fillna("").astype(str).tolist() if has_ct else [""] * len(train_df)
+        sd_idx_train = np.array(
+            [SUBDOMAIN_TO_INDEX.get(subdomain_name_from_meta(c, ct), -1) for c, ct in zip(train_df["center"], ct_vals)],
+            dtype=np.int64,
         )
+        center_deltas = compute_center_prior_deltas(
+            train_df["target_suspicious"].to_numpy(),
+            sd_idx_train,
+            num_centers=len(SUBDOMAIN_ORDER),
+            delta_clip=cfg.loss.subdomain_delta_clip,
+        ).to(device)
+        if is_main and cfg.loss.site_prior_tau > 0.0:
+            print(
+                f"Sub-domain CCLA active (site_prior_tau={cfg.loss.site_prior_tau:.2f}, "
+                f"clip={cfg.loss.subdomain_delta_clip:.2f}, within_center_rank={cfg.loss.within_center_mel_rank}, "
+                f"histo_w={cfg.loss.histo_neg_rank_weight:.2f}, serial_w={cfg.loss.serial_neg_rank_weight:.2f}) | "
+                f"deltas({','.join(SUBDOMAIN_ORDER)})={center_deltas.detach().cpu().numpy().round(3).tolist()}"
+            )
+    else:
+        c_idx_train = np.array([CENTER_TO_INDEX.get(str(c), -1) for c in train_df["center"]], dtype=np.int64)
+        center_deltas = compute_center_prior_deltas(train_df["target_suspicious"].to_numpy(), c_idx_train).to(device)
+        if is_main and cfg.loss.site_prior_tau > 0.0:
+            print(
+                f"CCLA active (site_prior_tau={cfg.loss.site_prior_tau:.2f}, "
+                f"within_center_rank={cfg.loss.within_center_mel_rank}) | "
+                f"center_deltas(BCN,VIDIR,MSK)={center_deltas.detach().cpu().numpy().round(3).tolist()}"
+            )
     criterion = ANDRYV5Loss(cfg.loss, class_priors=priors, center_prior_deltas=center_deltas).to(device)
     ema = ModelEMA(model, decay=cfg.train.ema_decay) if cfg.train.use_ema else None
 
@@ -653,6 +747,7 @@ def run_training(args):
     sample_weights = build_center_sample_weights(train_df, cfg.train.center_balance_mode)
     use_amp = device.type == "cuda" and autocast_dtype in (torch.float16, torch.bfloat16)
     heartbeat_path = os.path.join(run_dir, "live_heartbeat.json")
+    need_train_attn = (cfg.loss.border_attn_penalty_weight > 0.0) and (model.spatial_pooler is not None)
 
     for epoch in range(start_epoch, cfg.train.epochs + 1):
         t_ep = time.perf_counter()
@@ -686,6 +781,7 @@ def run_training(args):
         aux_sum = 0.0
         bin_sum = 0.0
         rank_sum = 0.0
+        battn_sum = 0.0
         seen = 0
         accum = cfg.train.grad_accum_steps
 
@@ -694,14 +790,25 @@ def run_training(args):
             yb = batch["target_suspicious"].to(device, non_blocking=True)
             yc = batch["class_index"].to(device, non_blocking=True)
             ci = batch["center_index"].to(device, non_blocking=True)
+            sdi = batch["subdomain_index"].to(device, non_blocking=True)
+            cf = batch["confirm_flag"].to(device, non_blocking=True)
 
             is_update_step = (step % accum == 0) or (step == len(train_loader))
             sync_ctx = ddp_model.no_sync() if (is_ddp and not is_update_step) else torch.enable_grad()
 
             with sync_ctx:
                 with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=use_amp):
-                    out = ddp_model(x)
-                losses = criterion(out["binary_logit"], out["aux_logits"], yb, yc, center_index=ci)
+                    out = ddp_model(x, return_attention=need_train_attn)
+                losses = criterion(
+                    out["binary_logit"],
+                    out["aux_logits"],
+                    yb,
+                    yc,
+                    center_index=ci,
+                    subdomain_index=sdi,
+                    confirm_flag=cf,
+                    spatial_attention=out.get("spatial_attention"),
+                )
                 scaled_loss = losses["loss"] / float(accum)
 
                 if use_scaler:
@@ -732,6 +839,7 @@ def run_training(args):
             aux_sum += float(losses["aux_loss"].item()) * bs
             bin_sum += float(losses["binary_loss"].item()) * bs
             rank_sum += float(losses["rank_loss"].item()) * bs
+            battn_sum += float(losses["border_attn_loss"].item()) * bs
 
             if is_main and (step == 1 or step % 100 == 0 or step == len(train_loader)):
                 el = time.perf_counter() - t_ep
@@ -739,10 +847,11 @@ def run_training(args):
                 rem_steps = max(0, len(train_loader) - step)
                 eta_ep = (el / max(step, 1)) * rem_steps
                 peak_gb = (torch.cuda.max_memory_allocated(device) / (1024 ** 3)) if device.type == "cuda" else 0.0
+                battn_str = f" b_attn={battn_sum/seen:.3f}" if need_train_attn else ""
                 print(
                     f"Ep {epoch}/{cfg.train.epochs} step {step:4d}/{len(train_loader)} | "
                     f"{ips:.1f} img/s | ETA_ep={eta_ep/60:.1f}m | VRAM={peak_gb:.1f}GB | "
-                    f"loss={loss_sum/seen:.4f} (aux={aux_sum/seen:.4f} bin={bin_sum/seen:.4f} rank={rank_sum/seen:.4f})",
+                    f"loss={loss_sum/seen:.4f} (aux={aux_sum/seen:.4f} bin={bin_sum/seen:.4f} rank={rank_sum/seen:.4f}{battn_str})",
                     flush=True,
                 )
                 save_atomic_json(
@@ -882,10 +991,16 @@ def run_training(args):
 
             # Verifiable Safety Harness (Hard Gates + Temp Scaling + Center Shortcut Ratio + Risk-Coverage)
             integrity = verify_split_disjointness(train_df, val_df)
+            eval_baseline = (
+                V56_LOCO_VIDIR_CONVNEXT_BASELINE
+                if (args.mode == "loco" and args.loco_center == "VIDIR")
+                else None
+            )
             ver_report = evaluate_with_hard_gates(
                 pred_df=tta_pred_df,
                 prob_col="p_fused",
                 logit_col="z_fused",
+                baseline=eval_baseline,
                 split_integrity=integrity,
                 fixed_platt_a=args.fixed_platt_a,
                 fixed_platt_b=args.fixed_platt_b,
@@ -930,6 +1045,9 @@ def run_training(args):
                 "backbone_family": cfg.model.backbone_family,
                 "canonical_circle_mask": bool(cfg.image.enable_canonical_circle_mask),
                 "chromophore_branch": bool(cfg.model.enable_chromophore_branch),
+                "subdomain_ccla": bool(cfg.loss.use_subdomain_ccla),
+                "artifact_aug": bool(cfg.image.enable_artifact_aug),
+                "border_attn_penalty": float(cfg.loss.border_attn_penalty_weight),
             }
             if getattr(model, "chromophore_branch", None) is not None:
                 extra_meta["chromophore_gate"] = float(model.chromophore_branch.gate.detach().cpu().item())
@@ -961,7 +1079,8 @@ def run_training(args):
             print(
                 f"TempCal ({ver_report['temperature']['mode']} T={ver_report['temperature']['value']:.3f}): "
                 f"Brier={cal_m['brier']:.5f} | NLL={cal_m['log_loss']:.5f} | ECE={cal_m['ece_15_bins']:.4f} | "
-                f"BCN/VIDIR NV ratio={sc_m.get('bcn_vidir_nv_median_ratio', float('nan')):.2f}x"
+                f"BCN/VIDIR NV ratio={sc_m.get('bcn_vidir_nv_median_ratio', float('nan')):.2f}x "
+                f"(histo-only={sc_m.get('bcn_vidir_nv_histo_median_ratio', float('nan')):.2f}x)"
             )
             print("Hard Gates:", json.dumps(ver_report["hard_gates"]))
             if "locked_threshold_audit" in ver_report:
@@ -995,9 +1114,10 @@ def run_training(args):
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="ANDRY V5/V5.6 Dermoscopy-Only Trainer")
+    p = argparse.ArgumentParser(description="ANDRY V5/V5.7 Dermoscopy-Only Trainer")
     p.add_argument("--preset", default="v5_flagship_ccla",
                    choices=["v5_flagship_ccla", "v5_flagship_ccla_lora",
+                            "v57_lora", "v57_convnext",
                             "v56_clean_lora", "v56_clean_convnext",
                             "v5_physics_lora", "v5_physics_convnext", "v5_physics_circle_only",
                             "v5_baseline_pooler", "v5_color_constancy", "v5_color_constancy_full",

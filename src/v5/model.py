@@ -606,10 +606,20 @@ class ANDRYV5ConvNeXtModel(nn.Module):
         x_imnet = ((rgb01 - mean) / std).to(dtype=pixel_values.dtype)
 
         if self.cfg.gradient_checkpointing and self.training and torch.is_grad_enabled():
-            # Native stage-level checkpointing (HF ConvNextV2Model lacks gradient_checkpointing_enable)
-            h = self.vision.embeddings(x_imnet)
-            for stage in self.layers:
-                h = torch_ckpt.checkpoint(stage, h, use_reentrant=False)
+            # Native stage-level checkpointing (HF ConvNextV2Model lacks gradient_checkpointing_enable).
+            # Keep frozen prefix (embeddings + stages[:prefix_end]) in no_grad to save VRAM and
+            # avoid checkpointing stages with zero trainable parameters.
+            if self.prefix_end > 0:
+                with torch.no_grad():
+                    h = self.vision.embeddings(x_imnet)
+                    for idx in range(self.prefix_end):
+                        h = self.layers[idx](h)
+                for idx in range(self.prefix_end, len(self.layers)):
+                    h = torch_ckpt.checkpoint(self.layers[idx], h, use_reentrant=False)
+            else:
+                h = self.vision.embeddings(x_imnet)
+                for stage in self.layers:
+                    h = torch_ckpt.checkpoint(stage, h, use_reentrant=False)
             last_map = h
             pooler_out = (
                 self.vision.layernorm(last_map.mean(dim=(-2, -1)))
@@ -710,10 +720,15 @@ def build_v5_model(
         return model
     if family == "convnextv2":
         # Load ConvNeXtV2 in FP32 master weights (89M params -> 356MB) for exact AMP updates
+        extra_kwargs = {}
+        dp = float(getattr(cfg, "convnext_drop_path_rate", 0.0) or 0.0)
+        if dp > 0.0:
+            extra_kwargs["drop_path_rate"] = dp
         hf_backbone = AutoModel.from_pretrained(
             cfg.base_model_id,
             revision=cfg.base_model_revision,
             dtype=torch.float32,
+            **extra_kwargs,
         )
         model = ANDRYV5ConvNeXtModel(hf_backbone, cfg).to(device)
         if device.type == "cuda" and autocast_dtype in (torch.float16, torch.bfloat16):

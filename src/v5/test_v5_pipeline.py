@@ -778,6 +778,230 @@ def test_v56_clean_presets_and_ddp_ranking():
     print("[PASS] test_v56_clean_presets_and_ddp_ranking")
 
 
+def test_v57_ood_hardening_ensemble_and_sync():
+    import random
+    import torch
+    import torch.nn as nn
+    from types import SimpleNamespace
+
+    from src.v5.config import (
+        CLASS_ORDER,
+        ImagePipelineConfig,
+        LossConfig,
+        ModelConfig,
+        SUBDOMAIN_ORDER,
+        SUBDOMAIN_TO_INDEX,
+    )
+    from src.v5.drive_sync import _detect_remote_name, build_audit_bundle, build_audit_summary
+    from src.v5.eval_ensemble import blend_predictions_df, compute_disagreement_risk_coverage_curve
+    from src.v5.image_pipeline import DermoscopicTransform, apply_synthetic_dermoscopic_artifacts
+    from src.v5.losses import (
+        ANDRYV5Loss,
+        compute_border_attention_penalty,
+        compute_center_prior_deltas,
+        confirm_flag_from_meta,
+        subdomain_name_from_meta,
+    )
+    from src.v5.metrics_and_calibration import evaluate_predictions_df
+    from src.v5.model import ANDRYV5ConvNeXtModel
+    from src.v5.train_v5 import get_preset_config
+    from src.v5.verifier import V56_LOCO_VIDIR_CONVNEXT_BASELINE, compute_center_shortcut_diagnostics
+
+    # 1. V5.7 presets & governance locks
+    c_cn = get_preset_config("v57_convnext")
+    c_lo = get_preset_config("v57_lora")
+    assert c_cn.model.backbone_family == "convnextv2"
+    assert c_cn.model.convnext_unfreeze_stages == 3 and c_cn.model.convnext_drop_path_rate == 0.25
+    assert c_cn.train.vision_top_lr == 5e-5 and c_cn.train.weight_decay_2d == 0.08
+    assert c_lo.model.backbone_family == "medsiglip" and c_lo.model.lora_rank == 8
+    for pcfg in (c_cn, c_lo):
+        assert pcfg.image.enable_artifact_aug is True
+        assert pcfg.image.enable_canonical_circle_mask is False
+        assert pcfg.image.enable_tight_optical_fov is True
+        assert pcfg.loss.use_subdomain_ccla is True
+        assert pcfg.loss.histo_neg_rank_weight == 1.50 and pcfg.loss.serial_neg_rank_weight == 0.50
+        assert pcfg.loss.border_attn_penalty_weight == 0.05
+        assert pcfg.train.allow_pad_training is False and pcfg.train.allow_isic2018_val_training is False
+
+    # 2. Synthetic dermoscopic artifact augmentation (train-only; deterministic bounds; no mutation)
+    base_im = Image.fromarray(np.full((256, 256, 3), 185, dtype=np.uint8), mode="RGB")
+    base_arr = np.asarray(base_im).copy()
+    aug_im = apply_synthetic_dermoscopic_artifacts(
+        base_im, ruler_p=1.0, corner_vignette_p=1.0, hair_p=1.0, rng=random.Random(123)
+    )
+    assert np.array_equal(np.asarray(base_im), base_arr), "Artifact augmentation mutated input PIL image!"
+    assert aug_im.size == (256, 256) and not np.array_equal(np.asarray(aug_im), base_arr)
+    # Eval transform MUST stay deterministic & artifact-free
+    tf_ev = DermoscopicTransform(c_cn.image, is_train=False)
+    t1, t2 = tf_ev(base_im), tf_ev(base_im)
+    assert torch.allclose(t1, t2)
+
+    # 3. Sub-domain CCLA clamping + confirmation-weighted MEL ranking + border attention penalty
+    assert subdomain_name_from_meta("VIDIR", "histopathology") == "VIDIR_HISTO"
+    assert subdomain_name_from_meta("VIDIR", "serial imaging showing no change") == "VIDIR_OTHER"
+    assert confirm_flag_from_meta("histopathology") == 1
+    assert confirm_flag_from_meta("serial imaging showing no change") == 2
+    assert confirm_flag_from_meta("single image expert consensus") == 0
+
+    y_sd = np.array([1, 1, 1, 0, 0,  1, 0, 0,  0, 0, 0, 0,  1, 0, 0, 0], dtype=np.int64)
+    sd_idx = np.array([
+        SUBDOMAIN_TO_INDEX["BCN_HISTO"], SUBDOMAIN_TO_INDEX["BCN_HISTO"], SUBDOMAIN_TO_INDEX["BCN_HISTO"],
+        SUBDOMAIN_TO_INDEX["BCN_HISTO"], SUBDOMAIN_TO_INDEX["BCN_HISTO"],
+        SUBDOMAIN_TO_INDEX["VIDIR_HISTO"], SUBDOMAIN_TO_INDEX["VIDIR_HISTO"], SUBDOMAIN_TO_INDEX["VIDIR_HISTO"],
+        SUBDOMAIN_TO_INDEX["VIDIR_OTHER"], SUBDOMAIN_TO_INDEX["VIDIR_OTHER"],
+        SUBDOMAIN_TO_INDEX["VIDIR_OTHER"], SUBDOMAIN_TO_INDEX["VIDIR_OTHER"],
+        SUBDOMAIN_TO_INDEX["MSK_HISTO"], SUBDOMAIN_TO_INDEX["MSK_HISTO"],
+        SUBDOMAIN_TO_INDEX["MSK_HISTO"], SUBDOMAIN_TO_INDEX["MSK_HISTO"],
+    ], dtype=np.int64)
+    sd_deltas = compute_center_prior_deltas(y_sd, sd_idx, num_centers=len(SUBDOMAIN_ORDER), delta_clip=1.15)
+    assert float(sd_deltas.min().item()) >= -1.15 - 1e-6 and float(sd_deltas.max().item()) <= 1.15 + 1e-6
+    assert abs(float(sd_deltas[SUBDOMAIN_TO_INDEX["VIDIR_OTHER"]].item()) - (-1.15)) < 1e-5
+    assert abs(float(sd_deltas[SUBDOMAIN_TO_INDEX["VIDIR_HISTO"]].item())) < 0.6
+
+    # Border attention penalty: 1.0 when mass is on perimeter, 0.0 when mass is strictly interior
+    a_corner = torch.zeros(2, 16, dtype=torch.float32)  # 4x4 grid
+    a_corner[:, 0] = 1.0  # top-left corner
+    a_center = torch.zeros(2, 16, dtype=torch.float32)
+    a_center[:, 5] = 1.0  # interior (1, 1)
+    assert abs(float(compute_border_attention_penalty(a_corner).item()) - 1.0) < 1e-6
+    assert abs(float(compute_border_attention_penalty(a_center).item()) - 0.0) < 1e-6
+
+    # Full loss forward/backward with sub-domain CCLA + confirm_flag + border attention
+    priors = torch.full((8,), 0.125, dtype=torch.float32)
+    crit = ANDRYV5Loss(c_cn.loss, priors, center_prior_deltas=sd_deltas)
+    b_log = torch.randn(8, requires_grad=True)
+    a_log = torch.randn(8, 8, requires_grad=True)
+    attn_s = torch.softmax(torch.randn(8, 16, requires_grad=True), dim=1)
+    yc = torch.tensor([0, 1, 4, 1, 2, 0, 1, 7], dtype=torch.long)
+    yb = torch.tensor([1, 0, 0, 0, 1, 1, 0, 1], dtype=torch.float32)
+    ci = torch.tensor([1, 1, 1, 1, 0, 0, 0, 2], dtype=torch.long)
+    sdi = torch.tensor([2, 2, 2, 3, 0, 0, 1, 4], dtype=torch.long)
+    cf = torch.tensor([1, 1, 1, 2, 1, 1, 0, 1], dtype=torch.long)
+    ld = crit(b_log, a_log, yb, yc, center_index=ci, subdomain_index=sdi, confirm_flag=cf, spatial_attention=attn_s)
+    assert float(ld["border_attn_loss"].item()) > 0.0
+    ld["loss"].backward()
+    assert b_log.grad is not None and a_log.grad is not None
+
+    # 4. ConvNeXtV2 with convnext_unfreeze_stages=3 + gradient_checkpointing=True (frozen prefix no_grad check)
+    class DummyStage(nn.Module):
+        def __init__(self, in_c, out_c, stride=2):
+            super().__init__()
+            self.conv = nn.Conv2d(in_c, out_c, kernel_size=3, stride=stride, padding=1)
+        def forward(self, x):
+            return self.conv(x)
+
+    class DummyConvNeXtV2(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(hidden_sizes=[16, 24, 32, 48])
+            self.embeddings = nn.Conv2d(3, 16, kernel_size=4, stride=4)
+            self.encoder = nn.Module()
+            self.encoder.stages = nn.ModuleList([
+                DummyStage(16, 16, stride=1),
+                DummyStage(16, 24, stride=2),
+                DummyStage(24, 32, stride=2),
+                DummyStage(32, 48, stride=2),
+            ])
+            self.layernorm = nn.LayerNorm(48)
+        def forward(self, pixel_values, return_dict=True):
+            h = self.embeddings(pixel_values)
+            for st in self.encoder.stages:
+                h = st(h)
+            return SimpleNamespace(last_hidden_state=h, pooler_output=self.layernorm(h.mean(dim=(-2, -1))))
+
+    m3 = ANDRYV5ConvNeXtModel(
+        DummyConvNeXtV2(),
+        ModelConfig(
+            backbone_family="convnextv2",
+            convnext_unfreeze_stages=3,
+            gradient_checkpointing=True,
+            enable_chromophore_branch=True,
+            chromophore_dim=32,
+            chromophore_input_size=64,
+        ),
+    )
+    assert m3.prefix_end == 1
+    assert all(not p.requires_grad for p in m3.vision.embeddings.parameters())
+    assert all(not p.requires_grad for p in m3.layers[0].parameters())
+    assert all(p.requires_grad for p in m3.layers[1].parameters())
+    m3.set_train_mode()
+    out_m3 = m3(torch.randn(2, 3, 128, 128), return_attention=True)
+    loss_m3 = out_m3["binary_logit"].sum() + out_m3["aux_logits"].sum() + compute_border_attention_penalty(out_m3["spatial_attention"])
+    loss_m3.backward()
+    for idx in (1, 2, 3):
+        for p in m3.layers[idx].parameters():
+            assert p.grad is not None and float(p.grad.abs().sum()) > 0.0
+
+    # 5. Ensemble logit & prob fusion + primary/secondary blend fix + disagreement abstention + histo diagnostics
+    rng = np.random.default_rng(19)
+    n = 160
+    classes = np.tile(np.array(CLASS_ORDER), n // 8)
+    y_bin = np.isin(classes, ["MEL", "BCC", "AKIEC", "SCC"]).astype(int)
+    z_a = rng.normal(loc=np.where(y_bin == 1, 1.8, -1.8), scale=0.9)
+    z_b = rng.normal(loc=np.where(y_bin == 1, 1.9, -1.7), scale=0.9)
+    p_a = 1.0 / (1.0 + np.exp(-z_a))
+    p_b = 1.0 / (1.0 + np.exp(-z_b))
+
+    def _mk(z, p, shift):
+        d = {
+            "isic_id": [f"ISIC_{k:04d}" for k in range(n)],
+            "v5_group_id": [f"G_{k:04d}" for k in range(n)],
+            "class_v3": classes,
+            "target_suspicious": y_bin,
+            "center": rng.choice(["BCN", "VIDIR", "MSK"], size=n),
+            "diagnosis_confirm_type": rng.choice(["histopathology", "serial imaging showing no change"], size=n),
+            "z_binary": z,
+            "p_binary": p,
+            "z_fused": z,
+            "p_fused": p,
+            "z_primary": z + shift,
+            "p_primary": 1.0 / (1.0 + np.exp(-(z + shift))),
+            "z_secondary": z - shift,
+            "p_secondary": 1.0 / (1.0 + np.exp(-(z - shift))),
+        }
+        for c in CLASS_ORDER:
+            d[f"z_class_{c}"] = np.where(classes == c, 1.0, -0.5)
+            d[f"p_class_{c}"] = np.where(classes == c, 0.5, 0.5 / 7.0)
+        return pd.DataFrame(d)
+
+    dfa, dfb = _mk(z_a, p_a, 0.2), _mk(z_b, p_b, -0.3)
+    for fm in ("logit", "prob"):
+        ens = blend_predictions_df(dfa, dfb, weight_a=0.5, fusion_mode=fm)
+        assert not np.allclose(ens["p_primary"].to_numpy(), dfa["p_primary"].to_numpy()), "p_primary must be blended!"
+        assert "expert_disagreement" in ens.columns and float(ens["expert_disagreement"].max()) > 0.0
+        dcurve = compute_disagreement_risk_coverage_curve(ens)
+        assert len(dcurve) == 6
+        met = evaluate_predictions_df(ens, "p_fused", include_subgroups=True)
+        assert "spec98_simul" in met["subgroups"]["histopathology_only"]
+        assert "by_confirm_type" in met["subgroups"]
+        sc = compute_center_shortcut_diagnostics(ens, "p_fused")
+        assert "bcn_vidir_nv_histo_median_ratio" in sc
+    assert V56_LOCO_VIDIR_CONVNEXT_BASELINE["roc_auc"] > 0.90
+
+    # 6. drive_sync remote detection, summary builder & bundle packager (excludes .pt)
+    assert _detect_remote_name("[my_drive]\ntype = drive\n", preferred="gdrive") == "my_drive"
+    assert _detect_remote_name("[gdrive]\ntype = drive\n", preferred="gdrive") == "gdrive"
+    with tempfile.TemporaryDirectory() as td:
+        wout = os.path.join(td, "v57_outputs")
+        rdir = os.path.join(wout, "runs", "demo_run")
+        os.makedirs(rdir, exist_ok=True)
+        with open(os.path.join(rdir, "best_v5_model.pt"), "wb") as f:
+            f.write(b"fakeweights")
+        with open(os.path.join(rdir, "verification_report.json"), "w", encoding="utf-8") as f:
+            json.dump({"verdict": "PROMOTED", "hard_gates": {}, "raw_metrics": {"roc_auc": 0.94}, "calibrated_metrics": {}, "center_shortcut_diagnostics": {}}, f)
+        summ = build_audit_summary(wout, run_name="test_run")
+        assert "demo_run" in summ["runs"]
+        tar_p, tar_sha = build_audit_bundle(wout, os.path.join(td, "bundle.tar.gz"))
+        assert os.path.isfile(tar_p) and len(tar_sha) == 64
+        import tarfile
+        with tarfile.open(tar_p, "r:gz") as tf:
+            names = tf.getnames()
+            assert any(n.endswith("audit_summary.json") for n in names)
+            assert not any(n.endswith(".pt") for n in names)
+
+    print("[PASS] test_v57_ood_hardening_ensemble_and_sync")
+
+
 if __name__ == "__main__":
     test_v5_clean_splits()
     test_image_and_color_pipeline()
@@ -786,4 +1010,5 @@ if __name__ == "__main__":
     test_multiview_b2_and_verifier()
     test_v55_physics_and_convnext()
     test_v56_clean_presets_and_ddp_ranking()
+    test_v57_ood_hardening_ensemble_and_sync()
     print("\nALL V5 TESTS PASSED!")

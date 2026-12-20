@@ -1,38 +1,58 @@
 #!/usr/bin/env python3
 """
-ANDRY / SkinScanner V5.5 — Cross-Architecture Ensemble Evaluator (ViT + Continuous CNN).
+ANDRY / SkinScanner V5.7 — Cross-Architecture Ensemble Evaluator (ViT + Continuous CNN).
 
 Research only. Not clinically validated. Not a medical device.
 
-Fuses two aligned validation prediction CSVs (e.g. MedSigLIP-448 LoRA Physics ViT +
-ConvNeXtV2-Base Physics CNN) in logit space, verifies Hard Safety Gates via verifier.py,
-computes paired lesion-group bootstrap 95% CIs vs each individual expert, saves full
-ensemble predictions + report, and logs cleanly to ledger.jsonl.
+Fuses two aligned validation prediction CSVs (e.g. MedSigLIP-448 LoRA ViT + ConvNeXtV2-Base CNN)
+in logit space and/or probability space, verifies Hard Safety Gates via verifier.py, computes
+paired lesion-group bootstrap 95% CIs vs each individual expert, evaluates disagreement-guided
+selective abstention (`|p_A - p_B|`), saves full ensemble predictions + report, and logs to ledger.jsonl.
 """
 
 import argparse
 import json
 import os
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
-from scipy.special import expit
+from scipy.special import expit, logit as sp_logit
 import torch
 
-from .config import CLASS_ORDER, DANGER_INDICES
+from .config import CLASS_ORDER, DANGER_INDICES, LOWER_RISK_CLASSES
 from .losses import fused_suspicious_logit
-from .metrics_and_calibration import evaluate_predictions_df, v5_selection_key
-from .verifier import append_ledger_entry, evaluate_with_hard_gates, sha256_file
+from .metrics_and_calibration import (
+    CLIP_EPS,
+    clip_prob,
+    evaluate_predictions_df,
+    global_spec_at_sens,
+    safe_auc,
+    v5_selection_key,
+)
+from .verifier import (
+    V56_LOCO_VIDIR_CONVNEXT_BASELINE,
+    append_ledger_entry,
+    evaluate_with_hard_gates,
+    sha256_file,
+)
 
 
 def blend_predictions_df(
     df_a: pd.DataFrame,
     df_b: pd.DataFrame,
-    weight_a: float = 0.60,
+    weight_a: float = 0.55,
     aux_alpha: float = 0.50,
+    fusion_mode: str = "logit",
 ) -> pd.DataFrame:
-    """Aligns two prediction DataFrames by isic_id and blends binary + 8-class logits in FP32."""
+    """
+    Aligns two prediction DataFrames by isic_id and blends predictions in FP32.
+    - fusion_mode="logit": blends binary + 8-class logits linearly in log-odds space.
+    - fusion_mode="prob": blends calibrated/raw probabilities linearly (`wa*p_A + wb*p_B`),
+      preventing a single overconfident false-negative logit from vetoing the orthogonal expert.
+    Also blends `z_primary`/`p_primary` and `z_secondary`/`p_secondary` when present in both inputs
+    and exports `p_expert_a`, `p_expert_b`, and `expert_disagreement = |p_A - p_B|`.
+    """
     wa = float(weight_a)
     wb = 1.0 - wa
     a = df_a.sort_values("isic_id").reset_index(drop=True)
@@ -42,30 +62,131 @@ def blend_predictions_df(
     )
 
     out = a.copy()
-    z_bin = wa * a["z_binary"].to_numpy(dtype=np.float64) + wb * b["z_binary"].to_numpy(dtype=np.float64)
-    z_aux = np.stack(
-        [
-            wa * a[f"z_class_{c}"].to_numpy(dtype=np.float64)
-            + wb * b[f"z_class_{c}"].to_numpy(dtype=np.float64)
-            for c in CLASS_ORDER
-        ],
-        axis=1,
-    )
-    a_t = torch.from_numpy(z_aux)
-    b_t = torch.from_numpy(z_bin)
-    q_aux = torch.softmax(a_t, dim=1).numpy()
-    z_fus = fused_suspicious_logit(b_t, a_t, aux_alpha=aux_alpha).numpy()
+    p_a_fus = a["p_fused"].to_numpy(dtype=np.float64) if "p_fused" in a.columns else expit(a["z_binary"].to_numpy(dtype=np.float64))
+    p_b_fus = b["p_fused"].to_numpy(dtype=np.float64) if "p_fused" in b.columns else expit(b["z_binary"].to_numpy(dtype=np.float64))
+
+    if fusion_mode == "logit":
+        z_bin = wa * a["z_binary"].to_numpy(dtype=np.float64) + wb * b["z_binary"].to_numpy(dtype=np.float64)
+        z_aux = np.stack(
+            [
+                wa * a[f"z_class_{c}"].to_numpy(dtype=np.float64)
+                + wb * b[f"z_class_{c}"].to_numpy(dtype=np.float64)
+                for c in CLASS_ORDER
+            ],
+            axis=1,
+        )
+        a_t = torch.from_numpy(z_aux)
+        b_t = torch.from_numpy(z_bin)
+        q_aux = torch.softmax(a_t, dim=1).numpy()
+        z_fus = fused_suspicious_logit(b_t, a_t, aux_alpha=aux_alpha).numpy()
+        p_bin = expit(z_bin)
+        p_fus = expit(z_fus)
+    elif fusion_mode == "prob":
+        p_bin_a = a["p_binary"].to_numpy(dtype=np.float64) if "p_binary" in a.columns else expit(a["z_binary"].to_numpy(dtype=np.float64))
+        p_bin_b = b["p_binary"].to_numpy(dtype=np.float64) if "p_binary" in b.columns else expit(b["z_binary"].to_numpy(dtype=np.float64))
+        p_bin = clip_prob(wa * p_bin_a + wb * p_bin_b)
+        z_bin = sp_logit(p_bin)
+
+        if all(f"p_class_{c}" in a.columns and f"p_class_{c}" in b.columns for c in CLASS_ORDER):
+            q_a = np.stack([a[f"p_class_{c}"].to_numpy(dtype=np.float64) for c in CLASS_ORDER], axis=1)
+            q_b = np.stack([b[f"p_class_{c}"].to_numpy(dtype=np.float64) for c in CLASS_ORDER], axis=1)
+        else:
+            za_a = np.stack([a[f"z_class_{c}"].to_numpy(dtype=np.float64) for c in CLASS_ORDER], axis=1)
+            za_b = np.stack([b[f"z_class_{c}"].to_numpy(dtype=np.float64) for c in CLASS_ORDER], axis=1)
+            q_a = torch.softmax(torch.from_numpy(za_a), dim=1).numpy()
+            q_b = torch.softmax(torch.from_numpy(za_b), dim=1).numpy()
+        q_aux = wa * q_a + wb * q_b
+        q_aux = np.clip(q_aux, CLIP_EPS, 1.0)
+        q_aux = q_aux / q_aux.sum(axis=1, keepdims=True)
+        z_aux = np.log(q_aux)
+
+        p_fus = clip_prob(wa * p_a_fus + wb * p_b_fus)
+        z_fus = sp_logit(p_fus)
+    else:
+        raise ValueError(f"Unknown fusion_mode: {fusion_mode}")
 
     out["z_binary"] = z_bin
-    out["p_binary"] = expit(z_bin)
+    out["p_binary"] = p_bin
     out["s_aux"] = q_aux[:, list(DANGER_INDICES)].sum(axis=1)
     out["z_fused"] = z_fus
-    out["p_fused"] = expit(z_fus)
+    out["p_fused"] = p_fus
     out["pred_class"] = np.argmax(q_aux, axis=1)
     for i, c in enumerate(CLASS_ORDER):
         out[f"z_class_{c}"] = z_aux[:, i]
         out[f"p_class_{c}"] = q_aux[:, i]
+
+    # Fix V5.6 CSV artifact: properly blend primary/secondary TTA views when present in both CSVs
+    for stem in ("primary", "secondary"):
+        zc, pc = f"z_{stem}", f"p_{stem}"
+        if zc in a.columns and zc in b.columns:
+            if fusion_mode == "logit":
+                zv = wa * a[zc].to_numpy(dtype=np.float64) + wb * b[zc].to_numpy(dtype=np.float64)
+                out[zc] = zv
+                out[pc] = expit(zv)
+            else:
+                pa_s = a[pc].to_numpy(dtype=np.float64) if pc in a.columns else expit(a[zc].to_numpy(dtype=np.float64))
+                pb_s = b[pc].to_numpy(dtype=np.float64) if pc in b.columns else expit(b[zc].to_numpy(dtype=np.float64))
+                pv = clip_prob(wa * pa_s + wb * pb_s)
+                out[pc] = pv
+                out[zc] = sp_logit(pv)
+
+    out["p_expert_a"] = p_a_fus
+    out["p_expert_b"] = p_b_fus
+    out["expert_disagreement"] = np.abs(p_a_fus - p_b_fus)
     return out
+
+
+def compute_disagreement_risk_coverage_curve(
+    df: pd.DataFrame,
+    prob_col: str = "p_fused",
+    disagreement_col: str = "expert_disagreement",
+    coverages: Sequence[float] = (1.0, 0.95, 0.90, 0.85, 0.80, 0.70),
+) -> List[Dict[str, float]]:
+    """
+    Selective abstention curve guided jointly by inter-architecture disagreement (`|p_A - p_B|`)
+    and proximity to the 98%-sensitivity operating boundary. Abstains first on high-uncertainty
+    lesions where ViT and CNN disagree or sit near the safety threshold.
+    """
+    if disagreement_col not in df.columns:
+        return []
+    y = df["target_suspicious"].to_numpy(dtype=np.int8)
+    cls = df["class_v3"].to_numpy()
+    p = clip_prob(df[prob_col].to_numpy(dtype=np.float64))
+    z = sp_logit(p)
+    dis = df[disagreement_col].to_numpy(dtype=np.float64)
+    _, thr98 = global_spec_at_sens(y, p, 0.98)
+    z_thr = float(sp_logit(np.clip(thr98, CLIP_EPS, 1.0 - CLIP_EPS)))
+
+    # Normalize boundary proximity and disagreement to comparable scales; higher = more uncertain (abstain first)
+    boundary_unc = 1.0 / (1.0 + np.abs(z - z_thr))
+    dis_scale = max(float(np.percentile(dis, 95.0)), 1e-4)
+    uncertainty = 0.50 * boundary_unc + 0.50 * np.clip(dis / dis_scale, 0.0, 2.0)
+    order = np.argsort(uncertainty)  # keep lowest uncertainty first
+    n = len(y)
+
+    curve: List[Dict[str, float]] = []
+    for cov in coverages:
+        k = max(1, int(round(cov * n)))
+        idx = order[:k]
+        yk = y[idx]
+        pk = p[idx]
+        clsk = cls[idx]
+        pred_pos = pk >= thr98
+        err_rate = float(np.mean(pred_pos != (yk == 1)))
+        mel_m = clsk == "MEL"
+        low_m = np.isin(clsk, LOWER_RISK_CLASSES)
+        mel_miss = float(np.mean(~pred_pos[mel_m])) if mel_m.any() else float("nan")
+        low_fp = float(np.mean(pred_pos[low_m])) if low_m.any() else float("nan")
+        curve.append({
+            "coverage": float(cov),
+            "n_kept": int(k),
+            "abstention_rate": float(1.0 - k / n),
+            "roc_auc": safe_auc(yk, pk),
+            "error_rate_at_thr98": err_rate,
+            "mel_miss_rate_at_thr98": mel_miss,
+            "lower_fp_rate_at_thr98": low_fp,
+        })
+    return curve
 
 
 def paired_group_bootstrap_delta(
@@ -125,13 +246,15 @@ def paired_group_bootstrap_delta(
 
 
 def main():
-    p = argparse.ArgumentParser(description="ANDRY V5.5 Cross-Architecture Ensemble Evaluator (ViT + CNN)")
-    p.add_argument("--pred-a", required=True, help="Expert A predictions CSV (e.g. ViT v5_physics_lora)")
-    p.add_argument("--pred-b", required=True, help="Expert B predictions CSV (e.g. CNN v5_physics_convnext)")
-    p.add_argument("--name-a", default="vit_physics_lora")
-    p.add_argument("--name-b", default="cnn_physics_convnext")
-    p.add_argument("--weights", default="0.50,0.60,0.65,0.70,0.75", help="Comma-separated weights for Expert A")
+    p = argparse.ArgumentParser(description="ANDRY V5.7 Cross-Architecture Ensemble Evaluator (ViT + CNN)")
+    p.add_argument("--pred-a", required=True, help="Expert A predictions CSV (e.g. ViT v57_lora)")
+    p.add_argument("--pred-b", required=True, help="Expert B predictions CSV (e.g. CNN v57_convnext)")
+    p.add_argument("--name-a", default="vit_lora")
+    p.add_argument("--name-b", default="cnn_convnext")
+    p.add_argument("--weights", default="0.35,0.40,0.45,0.50,0.55,0.60,0.65", help="Comma-separated weights for Expert A")
     p.add_argument("--fixed-weight-a", type=float, default=None, help="Optional single pre-frozen weight for lockbox eval")
+    p.add_argument("--fusion-mode", default="both", choices=["logit", "prob", "both"],
+                   help="Fusion space: logit, prob, or both (evaluates both and picks best by v5_selection_key)")
     p.add_argument("--split-tag", default="ablation_f123_vs_f4")
     p.add_argument("--out-dir", required=True)
     p.add_argument("--baseline-json", default=None)
@@ -151,36 +274,61 @@ def main():
         with open(args.baseline_json, "r", encoding="utf-8") as f:
             rb = json.load(f)
         baseline = rb.get("raw_metrics", rb)
+    elif args.split_tag == "loco_test_VIDIR":
+        baseline = V56_LOCO_VIDIR_CONVNEXT_BASELINE
 
     w_list = [float(args.fixed_weight_a)] if args.fixed_weight_a is not None else [float(x) for x in args.weights.split(",")]
+    modes = ["logit", "prob"] if args.fusion_mode == "both" else [args.fusion_mode]
 
-    sweep = []
-    best_w = None
-    best_key = None
-    best_df = None
-    best_rep = None
+    sweep: List[Dict[str, Any]] = []
+    best_by_mode: Dict[str, Dict[str, Any]] = {}
+    best_overall: Optional[Dict[str, Any]] = None
 
-    print(f"{'w_A':>6} | {'AUC':>7} | {'MEL':>7} | {'BCC':>7} | {'Sp95S':>6} | {'Sp98S':>6} | {'Brier':>7} | {'NLL':>7} | {'BCN/VID':>7}")
-    print("-" * 82)
-    for wa in [0.0] + w_list + [1.0]:
-        bdf = blend_predictions_df(df_a, df_b, weight_a=wa)
-        m = evaluate_predictions_df(bdf, prob_col="p_fused", include_subgroups=True)
-        rep = evaluate_with_hard_gates(bdf, prob_col="p_fused", logit_col="z_fused", baseline=baseline)
-        ratio = rep["center_shortcut_diagnostics"].get("bcn_vidir_nv_median_ratio", float("nan"))
-        print(
-            f"{wa:6.2f} | {m['roc_auc']:7.5f} | {m['auc_MEL_vs_lower']:7.5f} | {m['auc_BCC_vs_lower']:7.5f} | "
-            f"{m['spec95_simul']*100:5.2f}% | {m['spec98_simul']*100:5.2f}% | {m['brier']:7.5f} | {m['log_loss']:7.5f} | {ratio:6.2f}x"
-        )
-        if wa in w_list:
-            sweep.append({"weight_a": wa, "raw_metrics": m, "verdict": rep["verdict"]})
-            k = v5_selection_key(m)
-            if best_key is None or k > best_key:
-                best_key = k
-                best_w = wa
-                best_df = bdf
-                best_rep = rep
+    for fmode in modes:
+        print(f"\n--- Fusion mode: {fmode.upper()} ---")
+        print(f"{'w_A':>6} | {'AUC':>7} | {'MEL':>7} | {'BCC':>7} | {'Sp95S':>6} | {'Sp98S':>6} | {'Brier':>7} | {'NLL':>7} | {'BCN/VID':>7}")
+        print("-" * 82)
+        mode_best = None
+        for wa in [0.0] + w_list + [1.0]:
+            bdf = blend_predictions_df(df_a, df_b, weight_a=wa, fusion_mode=fmode)
+            m = evaluate_predictions_df(bdf, prob_col="p_fused", include_subgroups=True)
+            rep = evaluate_with_hard_gates(bdf, prob_col="p_fused", logit_col="z_fused", baseline=baseline)
+            ratio = rep["center_shortcut_diagnostics"].get("bcn_vidir_nv_median_ratio", float("nan"))
+            print(
+                f"{wa:6.2f} | {m['roc_auc']:7.5f} | {m['auc_MEL_vs_lower']:7.5f} | {m['auc_BCC_vs_lower']:7.5f} | "
+                f"{m['spec95_simul']*100:5.2f}% | {m['spec98_simul']*100:5.2f}% | {m['brier']:7.5f} | {m['log_loss']:7.5f} | {ratio:6.2f}x"
+            )
+            if wa in w_list:
+                entry = {"fusion_mode": fmode, "weight_a": wa, "raw_metrics": m, "verdict": rep["verdict"]}
+                sweep.append(entry)
+                k = v5_selection_key(m)
+                cand = {"key": k, "fusion_mode": fmode, "weight_a": wa, "df": bdf, "rep": rep, "metrics": m}
+                if mode_best is None or k > mode_best["key"]:
+                    mode_best = cand
+                if best_overall is None or k > best_overall["key"]:
+                    best_overall = cand
+        if mode_best is not None:
+            best_by_mode[fmode] = {
+                "weight_a": mode_best["weight_a"],
+                "verdict": mode_best["rep"]["verdict"],
+                "roc_auc": mode_best["metrics"]["roc_auc"],
+                "auc_MEL_vs_lower": mode_best["metrics"]["auc_MEL_vs_lower"],
+                "spec95_simul": mode_best["metrics"]["spec95_simul"],
+                "spec98_simul": mode_best["metrics"]["spec98_simul"],
+                "brier": mode_best["metrics"]["brier"],
+                "log_loss": mode_best["metrics"]["log_loss"],
+                "disagreement_risk_coverage_curve": compute_disagreement_risk_coverage_curve(mode_best["df"]),
+            }
 
-    assert best_df is not None and best_rep is not None and best_w is not None
+    assert best_overall is not None
+    best_df = best_overall["df"]
+    best_rep = best_overall["rep"]
+    best_w = best_overall["weight_a"]
+    best_fmode = best_overall["fusion_mode"]
+
+    dis_curve = compute_disagreement_risk_coverage_curve(best_df)
+    best_rep["disagreement_risk_coverage_curve"] = dis_curve
+
     boot_vs_a = paired_group_bootstrap_delta(best_df, df_a, n_boot=args.n_boot)
     boot_vs_b = paired_group_bootstrap_delta(best_df, df_b, n_boot=args.n_boot)
 
@@ -193,7 +341,9 @@ def main():
         "pred_a_sha256": sha256_file(args.pred_a),
         "pred_b_sha256": sha256_file(args.pred_b),
         "logit_correlation": corr,
+        "best_fusion_mode": best_fmode,
         "best_weight_a": best_w,
+        "best_by_fusion_mode": best_by_mode,
         "best_verification_report": best_rep,
         "bootstrap_vs_expert_a": boot_vs_a,
         "bootstrap_vs_expert_b": boot_vs_b,
@@ -206,18 +356,23 @@ def main():
     if args.ledger_path:
         append_ledger_entry(
             ledger_path=args.ledger_path,
-            experiment_name=f"ensemble_{args.name_a}_plus_{args.name_b}_w{int(round(best_w*100))}",
+            experiment_name=f"ensemble_{args.name_a}_plus_{args.name_b}_{best_fmode}_w{int(round(best_w*100))}",
             stage="stage3_vit_cnn_ensemble",
             split_tag=args.split_tag,
             verification_report=best_rep,
             extra={
+                "fusion_mode": best_fmode,
                 "weight_a": best_w,
                 "logit_correlation": corr,
+                "best_by_fusion_mode": {
+                    k: {kk: vv for kk, vv in v.items() if kk != "disagreement_risk_coverage_curve"}
+                    for k, v in best_by_mode.items()
+                },
                 "bootstrap_vs_a_mel": boot_vs_a["delta_auc_MEL"],
                 "bootstrap_vs_b_mel": boot_vs_b["delta_auc_MEL"],
             },
         )
-    print(f"\n[ENSEMBLE BEST w_A={best_w:.2f} | Verdict={best_rep['verdict']}] saved -> {out_json}")
+    print(f"\n[ENSEMBLE BEST mode={best_fmode} w_A={best_w:.2f} | Verdict={best_rep['verdict']}] saved -> {out_json}")
     print("Bootstrap vs Expert A (dMEL):", json.dumps(boot_vs_a["delta_auc_MEL"]))
     print("Bootstrap vs Expert B (dMEL):", json.dumps(boot_vs_b["delta_auc_MEL"]))
 

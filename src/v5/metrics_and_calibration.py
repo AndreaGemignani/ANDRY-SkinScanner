@@ -266,11 +266,45 @@ def evaluate_predictions_df(
             hp = df[df["diagnosis_confirm_type"] == "histopathology"]
             if len(hp) > 0:
                 hpm = hp[hp["class_v3"].isin(("MEL",) + LOWER_RISK_CLASSES)]
-                subgroups["histopathology_only"] = {
+                hp_mb = hp[hp["class_v3"].isin(("MEL", "BKL"))]
+                hp_s95, _ = simultaneous_spec_at_sens(hp["class_v3"].to_numpy(), hp[prob_col].to_numpy(), 0.95)
+                hp_s98, _ = simultaneous_spec_at_sens(hp["class_v3"].to_numpy(), hp[prob_col].to_numpy(), 0.98)
+                hp_info: Dict[str, Any] = {
                     "n": int(len(hp)),
                     "roc_auc": safe_auc(hp["target_suspicious"].to_numpy(), hp[prob_col].to_numpy()),
                     "auc_MEL": safe_auc((hpm["class_v3"] == "MEL").to_numpy(), hpm[prob_col].to_numpy()),
+                    "auc_MEL_vs_BKL": safe_auc((hp_mb["class_v3"] == "MEL").to_numpy(), hp_mb[prob_col].to_numpy()),
+                    "spec95_simul": hp_s95,
+                    "spec98_simul": hp_s98,
                 }
+                if "center" in hp.columns:
+                    bcn_nv = hp[(hp["center"] == "BCN") & (hp["class_v3"] == "NV")][prob_col]
+                    vid_nv = hp[(hp["center"] == "VIDIR") & (hp["class_v3"] == "NV")][prob_col]
+                    if len(bcn_nv) > 0 and len(vid_nv) > 0:
+                        hp_info["bcn_nv_median"] = float(bcn_nv.median())
+                        hp_info["vidir_nv_median"] = float(vid_nv.median())
+                        hp_info["bcn_vidir_nv_ratio_histo"] = float(bcn_nv.median() / max(float(vid_nv.median()), 1e-6))
+                subgroups["histopathology_only"] = hp_info
+
+            # Sub-domain audit by confirmation type (detects MoleMax serial-imaging shortcut directly)
+            ct_res: Dict[str, Any] = {}
+            ct_series = df["diagnosis_confirm_type"].fillna("NA").astype(str)
+            for ct_name, g in df.groupby(ct_series):
+                g_low = g[g["target_suspicious"] == 0]
+                g_nv = g[g["class_v3"] == "NV"]
+                tn_rate = (
+                    float((g_low[prob_col].to_numpy(dtype=np.float64) < t98).mean())
+                    if (len(g_low) > 0 and np.isfinite(t98))
+                    else float("nan")
+                )
+                ct_res[str(ct_name)] = {
+                    "n": int(len(g)),
+                    "positive_n": int((g["target_suspicious"] == 1).sum()),
+                    "nv_n": int(len(g_nv)),
+                    "nv_median_score": float(g_nv[prob_col].median()) if len(g_nv) > 0 else float("nan"),
+                    "lower_tn_rate_at_thr98": tn_rate,
+                }
+            subgroups["by_confirm_type"] = ct_res
         if "anatom_site_1" in df.columns:
             hn = df[df["anatom_site_1"] == "Head and neck"]
             if len(hn) > 0:

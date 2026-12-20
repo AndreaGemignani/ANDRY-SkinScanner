@@ -20,6 +20,7 @@ import os
 import random
 import shutil
 import time
+from datetime import timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -184,9 +185,11 @@ def init_distributed() -> Tuple[bool, int, int, int]:
         world_size = int(os.environ["WORLD_SIZE"])
         local_rank = int(os.environ.get("LOCAL_RANK", 0))
         backend = "nccl" if torch.cuda.is_available() else "gloo"
-        dist.init_process_group(backend=backend)
+        # 120-min collective timeout: rank 0 alone validates (10k imgs on LOCO ~15-25 min) while
+        # other ranks wait at the barrier; default 10 min killed the LOCO run on Kaggle.
         if torch.cuda.is_available():
             torch.cuda.set_device(local_rank)
+        dist.init_process_group(backend=backend, timeout=timedelta(minutes=120))
         return True, rank, world_size, local_rank
     return False, 0, 1, 0
 

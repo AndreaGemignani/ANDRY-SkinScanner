@@ -999,6 +999,36 @@ def test_v57_ood_hardening_ensemble_and_sync():
             assert any(n.endswith("audit_summary.json") for n in names)
             assert not any(n.endswith(".pt") for n in names)
 
+        # 6b. GitHub Draft Release sync (mocked REST API: verifies draft=True & asset upload)
+        import src.v5.drive_sync as ds_mod
+        calls = []
+        def _mock_gh(url, token, method="GET", json_body=None, raw_bytes=None, content_type="application/json", timeout=180):
+            calls.append((method, url, json_body))
+            if method == "GET" and url.endswith("/releases?per_page=30"):
+                return 200, b"[]"
+            if method == "POST" and url.endswith("/releases"):
+                assert json_body["draft"] is True and json_body["tag_name"] == "audit-test_run"
+                return 201, json.dumps({"id": 999, "upload_url": "https://uploads.github.com/r/999/assets{?name}", "assets": []}).encode()
+            if method == "POST" and "uploads.github.com" in url:
+                assert raw_bytes is not None and len(raw_bytes) > 0
+                return 201, b"{}"
+            return 200, b"{}"
+
+        orig_req = ds_mod._gh_api_request
+        orig_tok = os.environ.get("GH_TOKEN")
+        try:
+            ds_mod._gh_api_request = _mock_gh
+            os.environ["GH_TOKEN"] = "fake_unit_test_token"
+            ok_gh = ds_mod.sync_run_to_github_release(wout, "test_run", tar_p, tar_sha, summ, repo="AndreaGemignani/ANDRY-SkinScanner")
+            assert ok_gh is True
+            assert any(m == "POST" and "bundle.tar.gz" in u for m, u, _ in calls)
+        finally:
+            ds_mod._gh_api_request = orig_req
+            if orig_tok is None:
+                os.environ.pop("GH_TOKEN", None)
+            else:
+                os.environ["GH_TOKEN"] = orig_tok
+
     print("[PASS] test_v57_ood_hardening_ensemble_and_sync")
 
 

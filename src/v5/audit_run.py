@@ -300,27 +300,109 @@ def audit_unpacked_dir(root_dir: pathlib.Path) -> None:
             print(f"  {c}")
 
 
+DEFAULT_GITHUB_REPO = "AndreaGemignani/ANDRY-SkinScanner"
+
+
+def fetch_bundle_from_github(
+    repo: str,
+    run_name: Optional[str],
+    work_root: pathlib.Path,
+) -> Tuple[pathlib.Path, Optional[Dict[str, Any]]]:
+    """Fetches the latest (or named) `audit-*` GitHub Draft/Published Release bundle via `gh api`."""
+    raw = subprocess.check_output(["gh", "api", f"repos/{repo}/releases?per_page=30"], text=True)
+    releases = json.loads(raw)
+    audit_rels = [r for r in releases if str(r.get("tag_name", "")).startswith("audit-")]
+    if not audit_rels:
+        raise FileNotFoundError(f"No 'audit-*' releases found in GitHub repo {repo}")
+
+    if run_name is not None:
+        target_tag = run_name if run_name.startswith("audit-") else f"audit-{run_name}"
+        chosen_rel = next((r for r in audit_rels if r.get("tag_name") == target_tag), None)
+        if chosen_rel is None:
+            raise FileNotFoundError(
+                f"GitHub release '{target_tag}' not found. Available: {[r.get('tag_name') for r in audit_rels]}"
+            )
+    else:
+        audit_rels.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
+        chosen_rel = audit_rels[0]
+
+    tag = str(chosen_rel["tag_name"])
+    rname = tag[len("audit-"):] if tag.startswith("audit-") else tag
+    assets = chosen_rel.get("assets", [])
+    tar_asset = next((a for a in assets if str(a.get("name", "")).endswith(".tar.gz")), None)
+    if tar_asset is None:
+        raise FileNotFoundError(f"No .tar.gz asset attached to GitHub release '{tag}'")
+
+    run_dir = work_root / rname
+    run_dir.mkdir(parents=True, exist_ok=True)
+    tar_local = run_dir / str(tar_asset["name"])
+
+    print(
+        f"[GITHUB] Release '{tag}' (draft={chosen_rel.get('draft')}, created={chosen_rel.get('created_at')}) "
+        f"-> downloading {tar_asset['name']} ({int(tar_asset.get('size', 0))/1024**2:.2f} MiB)..."
+    )
+    with open(tar_local, "wb") as out_f:
+        subprocess.run(
+            [
+                "gh",
+                "api",
+                "-H",
+                "Accept: application/octet-stream",
+                f"repos/{repo}/releases/assets/{tar_asset['id']}",
+            ],
+            stdout=out_f,
+            check=True,
+        )
+
+    # Verify SHA-256 if embedded in release body JSON block
+    body = str(chosen_rel.get("body") or "")
+    m = re.search(r"```json\s*(\{.*?\})\s*```", body, flags=re.S)
+    meta = None
+    if m:
+        try:
+            meta = json.loads(m.group(1))
+            exp_sha = meta.get("bundle_sha256")
+            if exp_sha:
+                got_sha = sha256_file(str(tar_local))
+                assert got_sha == exp_sha, f"GitHub bundle SHA-256 mismatch! got={got_sha} exp={exp_sha}"
+                print(f"[VERIFIED] GitHub bundle SHA-256 matched: {got_sha[:16]}...")
+        except Exception as exc:
+            print(f"[WARN] Could not parse/verify release body metadata: {exc}")
+    return tar_local, meta
+
+
 def main():
-    p = argparse.ArgumentParser(description="ANDRY V5.7 One-Command Remote Audit CLI")
-    p.add_argument("--latest", action="store_true", help="Fetch latest run via LATEST_RUN.json from Google Drive")
-    p.add_argument("--run-name", default=None, help="Specific run folder/tar name inside skinscanner/results/")
+    p = argparse.ArgumentParser(description="ANDRY V5.7 One-Command Remote Audit CLI (GitHub Releases + Google Drive)")
+    p.add_argument("--latest", action="store_true", help="Fetch latest run automatically")
+    p.add_argument("--source", default="auto", choices=["auto", "github", "drive"],
+                   help="Remote backend to inspect (auto tries GitHub Draft Releases first, then Drive)")
+    p.add_argument("--run-name", default=None, help="Specific run name (e.g. run_v57_20261221_0900)")
     p.add_argument("--local-tar", default=None, help="Inspect an already-downloaded local .tar.gz bundle")
+    p.add_argument("--github-repo", default=DEFAULT_GITHUB_REPO)
     p.add_argument("--folder-id", default=DRIVE_RESULTS_FOLDER_ID)
     p.add_argument("--work-root", default="/tmp/skinscanner_audit")
     args = p.parse_args()
 
     work_root = pathlib.Path(args.work_root)
     work_root.mkdir(parents=True, exist_ok=True)
+    req_name = None if (args.latest or not args.run_name) else args.run_name
 
     if args.local_tar:
         tar_path = pathlib.Path(args.local_tar)
         unpack_dir = work_root / tar_path.stem.replace(".tar", "")
+    elif args.source == "github":
+        tar_path, _ = fetch_bundle_from_github(args.github_repo, req_name, work_root)
+        unpack_dir = tar_path.parent / "unpacked"
+    elif args.source == "drive":
+        tar_path, _ = fetch_bundle_from_drive(args.folder_id, req_name, work_root)
+        unpack_dir = tar_path.parent / "unpacked"
     else:
-        tar_path, _ = fetch_bundle_from_drive(
-            folder_id=args.folder_id,
-            run_name=None if (args.latest or not args.run_name) else args.run_name,
-            work_root=work_root,
-        )
+        # auto: try GitHub Draft Releases first, fallback to Google Drive
+        try:
+            tar_path, _ = fetch_bundle_from_github(args.github_repo, req_name, work_root)
+        except Exception as gh_exc:
+            print(f"[AUTO] GitHub fetch skipped ({gh_exc}) -> falling back to Google Drive...")
+            tar_path, _ = fetch_bundle_from_drive(args.folder_id, req_name, work_root)
         unpack_dir = tar_path.parent / "unpacked"
 
     unpack_dir.mkdir(parents=True, exist_ok=True)

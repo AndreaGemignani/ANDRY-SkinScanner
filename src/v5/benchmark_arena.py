@@ -783,10 +783,23 @@ def predict_zeroshot_openclip(
 ) -> pd.DataFrame:
     """
     Zero-shot dermoscopy inference for OpenCLIP-hosted SOTA VLMs:
-      - `hf-hub:redlessone/DermFM-Zero`
+      - `hf-hub:redlessone/DermFM-Zero` (uses bundled open_clip fork via DERMFM_ZERO_SRC)
       - `hf-hub:redlessone/DermLIP_PanDerm-base-w-PubMed-256`
       - `hf-hub:microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224`
     """
+    import sys
+
+    dermfm_src = os.environ.get("DERMFM_ZERO_SRC")
+    needs_fork = any(k in hf_hub_id for k in ("DermFM-Zero", "DermLIP_PanDerm", "PanDerm"))
+    if needs_fork and dermfm_src and os.path.isdir(dermfm_src):
+        if dermfm_src not in sys.path:
+            sys.path.insert(0, dermfm_src)
+        # Ensure we bind to the bundled open_clip fork rather than an already-imported upstream module
+        loaded = sys.modules.get("open_clip")
+        if loaded is not None and not str(getattr(loaded, "__file__", "")).startswith(os.path.abspath(dermfm_src)):
+            for mod_k in [k for k in list(sys.modules.keys()) if k == "open_clip" or k.startswith("open_clip.")]:
+                del sys.modules[mod_k]
+
     import open_clip
     import torch
     import torch.nn.functional as F

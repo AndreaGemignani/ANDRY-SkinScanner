@@ -1180,6 +1180,99 @@ def test_v57b_presets_logit_disagreement_and_colab_sync():
     print("[PASS] test_v57b_presets_logit_disagreement_and_colab_sync")
 
 
+def test_benchmark_arena_zero_leakage_and_leaderboard():
+    from src.v5.benchmark_arena import (
+        ZERO_SHOT_CLASS_PROMPTS,
+        _probs_to_pred_df,
+        _standardize_manifest,
+        audit_and_filter_zero_leakage,
+        bootstrap_metrics_ci,
+        build_llm_style_leaderboard_markdown,
+        evaluate_benchmark_predictions,
+        generate_benchmark_figures,
+    )
+    from src.v5.config import CLASS_ORDER
+
+    # 1. All 8 classes have non-empty dermatoscopic prompts
+    assert set(ZERO_SHOT_CLASS_PROMPTS.keys()) == set(CLASS_ORDER)
+    assert all(len(v) >= 3 for v in ZERO_SHOT_CLASS_PROMPTS.values())
+
+    # 2. Zero-leakage auditor detects and drops overlap across multiple sources
+    raw_df = _standardize_manifest(pd.DataFrame({
+        "image_id": [f"ISIC_{k:07d}" for k in range(20)],
+        "image_path": [f"/tmp/img_{k}.jpg" for k in range(20)],
+        "class_v3": [CLASS_ORDER[k % 8] for k in range(20)],
+    }), "MILK10k_Derm")
+    exclusions = {
+        "isic2019_train": {"ISIC_0000000", "ISIC_0000001"},
+        "dermfm_zero_isic": {"ISIC_0000001", "ISIC_0000002"},
+    }
+    clean_df, rec = audit_and_filter_zero_leakage(raw_df, "MILK10k_Derm", exclusions, strict_drop_overlap=True)
+    assert rec["n_original"] == 20 and rec["n_overlap_detected"] == 3 and rec["n_clean_evaluated"] == 17
+    assert rec["overlap_by_source"]["isic2019_train"] == 2
+    assert rec["overlap_by_source"]["dermfm_zero_isic"] == 2
+    assert rec["zero_leakage_verified"] is True
+    assert not set(clean_df["image_id"]).intersection({"ISIC_0000000", "ISIC_0000001", "ISIC_0000002"})
+
+    # 3. End-to-end metrics + bootstrap 95% CI + LLM-style leaderboard ranking across 3 dermoscopy cohorts
+    rng = np.random.default_rng(77)
+
+    def _sim_cohort(dname, classes_pool, n, sep_strong=2.4, sep_weak=0.8):
+        cls = np.tile(np.array(classes_pool), n // len(classes_pool))
+        m_df = _standardize_manifest(pd.DataFrame({
+            "image_id": [f"{dname}_{k:04d}" for k in range(len(cls))],
+            "group_id": [f"{dname}_G{k:04d}" for k in range(len(cls))],
+            "image_path": [f"/tmp/{dname}_{k}.jpg" for k in range(len(cls))],
+            "class_v3": cls,
+        }), dname)
+        out_preds = {}
+        for mkey, sep in (("ANDRY_V57b_Ensemble", sep_strong), ("DermFM_Zero", 1.5), ("MedSigLIP_448_ZeroShot", sep_weak)):
+            q = np.full((len(cls), 8), 0.02, dtype=np.float64)
+            for idx_r, c in enumerate(cls):
+                q[idx_r, CLASS_ORDER.index(c)] += float(np.exp(sep * 0.5))
+            q += rng.uniform(0.0, 0.25, size=q.shape)
+            q /= q.sum(axis=1, keepdims=True)
+            y_b = m_df["target_suspicious"].to_numpy()
+            zb = rng.normal(loc=np.where(y_b == 1, sep, -sep), scale=0.8)
+            pb = 1.0 / (1.0 + np.exp(-zb))
+            dfp = _probs_to_pred_df(m_df, q, p_binary=pb, z_binary=zb, z_classes_8=np.log(q), present_classes=classes_pool)
+            met = evaluate_benchmark_predictions(dfp)
+            cis = bootstrap_metrics_ci(dfp, n_boot=40, seed=11)
+            out_preds[mkey] = {"metrics": met, "ci_95": cis}
+        return out_preds, {"n_original": len(cls), "n_overlap_detected": 0, "n_clean_evaluated": len(cls), "zero_leakage_verified": True}
+
+    results = {}
+    leak_audit = {}
+    for dname, cpool, n_sz in (
+        ("ISIC2018_Test", ["MEL", "NV", "BCC", "AKIEC", "BKL", "DF", "VASC"], 140),
+        ("MILK10k_Derm", list(CLASS_ORDER), 160),
+        ("PH2", ["MEL", "NV"], 80),
+        ("ISIC2018_Val_Legacy", ["MEL", "NV", "BCC", "AKIEC", "BKL", "DF", "VASC"], 70),
+    ):
+        mp, la = _sim_cohort(dname, cpool, n_sz)
+        leak_audit[dname] = la
+        for mk, val in mp.items():
+            results.setdefault(mk, {})[dname] = val
+
+    md_text, ranked = build_llm_style_leaderboard_markdown(results, leak_audit)
+    assert ranked[0]["model_key"] == "ANDRY_V57b_Ensemble"
+    assert ranked[-1]["model_key"] == "MedSigLIP_448_ZeroShot"
+    assert "Zero-Leakage Dermoscopy SOTA Leaderboard" in md_text
+    assert "ISIC2018_Val_Legacy" in md_text
+    assert "MILK10k_Derm" in md_text
+
+    # Optional matplotlib chart generation check
+    try:
+        import matplotlib  # noqa: F401
+        with tempfile.TemporaryDirectory() as td:
+            figs = generate_benchmark_figures(ranked, results, td)
+            assert len(figs) == 3 and all(os.path.isfile(fp) and os.path.getsize(fp) > 5000 for fp in figs)
+    except ImportError:
+        pass
+
+    print("[PASS] test_benchmark_arena_zero_leakage_and_leaderboard")
+
+
 if __name__ == "__main__":
     test_v5_clean_splits()
     test_image_and_color_pipeline()
@@ -1190,4 +1283,5 @@ if __name__ == "__main__":
     test_v56_clean_presets_and_ddp_ranking()
     test_v57_ood_hardening_ensemble_and_sync()
     test_v57b_presets_logit_disagreement_and_colab_sync()
+    test_benchmark_arena_zero_leakage_and_leaderboard()
     print("\nALL V5 TESTS PASSED!")

@@ -171,13 +171,18 @@ def audit_unpacked_dir(root_dir: pathlib.Path) -> None:
     runs_dir = runs_dirs[0]
     work_out = runs_dir.parent
 
-    status_p = work_out / "last_kaggle_run_status.json"
-    if status_p.is_file():
+    status_p = None
+    for cand_fn in ("last_colab_run_status.json", "last_kaggle_run_status.json"):
+        p_cand = work_out / cand_fn
+        if p_cand.is_file():
+            status_p = p_cand
+            break
+    if status_p is not None:
         st = json.loads(status_p.read_text(encoding="utf-8"))
         print(
-            f"\n=== RUN STATUS ===\n"
-            f"release={st.get('release')} | commit={st.get('git_commit')} | "
-            f"gpu={st.get('n_gpus')}x {st.get('gpu')} | elapsed={st.get('elapsed_hours')}h | error={st.get('error')}"
+            f"\n=== RUN STATUS ({status_p.name}) ===\n"
+            f"platform={st.get('platform', 'unknown')} | release={st.get('release')} | commit={st.get('git_commit')} | "
+            f"gpu={st.get('n_gpus', 1)}x {st.get('gpu')} | elapsed={st.get('elapsed_hours')}h | error={st.get('error')}"
         )
         for sname, sinfo in st.get("stages", {}).items():
             print(f"  stage {sname:35s}: rc={sinfo.get('returncode')} ({sinfo.get('elapsed_sec')}s)")
@@ -303,42 +308,108 @@ def audit_unpacked_dir(root_dir: pathlib.Path) -> None:
 DEFAULT_GITHUB_REPO = "AndreaGemignani/ANDRY-SkinScanner"
 
 
+def _parse_release_body_meta(rel: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    body = str(rel.get("body") or "")
+    m = re.search(r"```json\s*(\{.*?\})\s*```", body, flags=re.S)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(1))
+    except Exception:
+        return None
+
+
+def _extract_release_run_name(rel: Dict[str, Any]) -> Optional[str]:
+    """
+    Extracts the canonical run_name from a GitHub Release or Draft Release.
+    GitHub rewrites Draft Release `tag_name` to `untagged-<hash>`, so we inspect:
+      1) `name` starting with `Audit `
+      2) `tag_name` starting with `audit-`
+      3) embedded JSON metadata block `run_name`
+    """
+    name = str(rel.get("name") or "").strip()
+    if name.startswith("Audit ") and len(name) > len("Audit "):
+        return name[len("Audit "):].strip()
+    tag = str(rel.get("tag_name") or "").strip()
+    if tag.startswith("audit-") and len(tag) > len("audit-"):
+        return tag[len("audit-"):].strip()
+    meta = _parse_release_body_meta(rel)
+    if meta and meta.get("run_name"):
+        return str(meta["run_name"]).strip()
+    return None
+
+
+def _extract_release_updated_utc(rel: Dict[str, Any]) -> str:
+    meta = _parse_release_body_meta(rel)
+    if meta and meta.get("updated_utc"):
+        return str(meta["updated_utc"])
+    return str(rel.get("published_at") or rel.get("created_at") or "")
+
+
+def _parse_iso_ts(ts: Optional[str]) -> float:
+    if not ts:
+        return -1.0
+    import datetime as _dt
+
+    try:
+        s = str(ts).strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return _dt.datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return -1.0
+
+
+def _list_github_audit_releases(repo: str) -> List[Dict[str, Any]]:
+    raw = subprocess.check_output(["gh", "api", f"repos/{repo}/releases?per_page=30"], text=True)
+    releases = json.loads(raw)
+    out: List[Dict[str, Any]] = []
+    for r in releases:
+        rname = _extract_release_run_name(r)
+        if not rname:
+            continue
+        has_tar = any(str(a.get("name", "")).endswith(".tar.gz") for a in r.get("assets", []))
+        if not has_tar:
+            continue
+        out.append(r)
+    out.sort(key=lambda r: (_parse_iso_ts(_extract_release_updated_utc(r)), int(r.get("id", 0))), reverse=True)
+    return out
+
+
 def fetch_bundle_from_github(
     repo: str,
     run_name: Optional[str],
     work_root: pathlib.Path,
 ) -> Tuple[pathlib.Path, Optional[Dict[str, Any]]]:
-    """Fetches the latest (or named) `audit-*` GitHub Draft/Published Release bundle via `gh api`."""
-    raw = subprocess.check_output(["gh", "api", f"repos/{repo}/releases?per_page=30"], text=True)
-    releases = json.loads(raw)
-    audit_rels = [r for r in releases if str(r.get("tag_name", "")).startswith("audit-")]
+    """Fetches the latest (or named) `Audit <run_name>` / `audit-*` GitHub Draft/Published Release bundle via `gh api`."""
+    audit_rels = _list_github_audit_releases(repo)
     if not audit_rels:
-        raise FileNotFoundError(f"No 'audit-*' releases found in GitHub repo {repo}")
+        raise FileNotFoundError(f"No audit releases with .tar.gz assets found in GitHub repo {repo}")
 
     if run_name is not None:
-        target_tag = run_name if run_name.startswith("audit-") else f"audit-{run_name}"
-        chosen_rel = next((r for r in audit_rels if r.get("tag_name") == target_tag), None)
+        clean_req = run_name[len("audit-"):] if run_name.startswith("audit-") else run_name
+        chosen_rel = next((r for r in audit_rels if _extract_release_run_name(r) == clean_req), None)
         if chosen_rel is None:
+            avail = [_extract_release_run_name(r) for r in audit_rels]
             raise FileNotFoundError(
-                f"GitHub release '{target_tag}' not found. Available: {[r.get('tag_name') for r in audit_rels]}"
+                f"GitHub audit release '{clean_req}' not found. Available: {avail}"
             )
     else:
-        audit_rels.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
         chosen_rel = audit_rels[0]
 
-    tag = str(chosen_rel["tag_name"])
-    rname = tag[len("audit-"):] if tag.startswith("audit-") else tag
+    rname = _extract_release_run_name(chosen_rel) or str(chosen_rel.get("tag_name", "unknown"))
     assets = chosen_rel.get("assets", [])
     tar_asset = next((a for a in assets if str(a.get("name", "")).endswith(".tar.gz")), None)
     if tar_asset is None:
-        raise FileNotFoundError(f"No .tar.gz asset attached to GitHub release '{tag}'")
+        raise FileNotFoundError(f"No .tar.gz asset attached to GitHub release '{rname}'")
 
     run_dir = work_root / rname
     run_dir.mkdir(parents=True, exist_ok=True)
     tar_local = run_dir / str(tar_asset["name"])
 
     print(
-        f"[GITHUB] Release '{tag}' (draft={chosen_rel.get('draft')}, created={chosen_rel.get('created_at')}) "
+        f"[GITHUB] Release '{chosen_rel.get('name') or chosen_rel.get('tag_name')}' "
+        f"(id={chosen_rel.get('id')}, draft={chosen_rel.get('draft')}, updated={_extract_release_updated_utc(chosen_rel)}) "
         f"-> downloading {tar_asset['name']} ({int(tar_asset.get('size', 0))/1024**2:.2f} MiB)..."
     )
     with open(tar_local, "wb") as out_f:
@@ -355,28 +426,64 @@ def fetch_bundle_from_github(
         )
 
     # Verify SHA-256 if embedded in release body JSON block
-    body = str(chosen_rel.get("body") or "")
-    m = re.search(r"```json\s*(\{.*?\})\s*```", body, flags=re.S)
-    meta = None
-    if m:
+    meta = _parse_release_body_meta(chosen_rel)
+    if meta:
         try:
-            meta = json.loads(m.group(1))
             exp_sha = meta.get("bundle_sha256")
             if exp_sha:
                 got_sha = sha256_file(str(tar_local))
                 assert got_sha == exp_sha, f"GitHub bundle SHA-256 mismatch! got={got_sha} exp={exp_sha}"
                 print(f"[VERIFIED] GitHub bundle SHA-256 matched: {got_sha[:16]}...")
         except Exception as exc:
-            print(f"[WARN] Could not parse/verify release body metadata: {exc}")
+            print(f"[WARN] Could not verify release body metadata: {exc}")
     return tar_local, meta
 
 
+def _choose_freshest_backend(
+    repo: str,
+    folder_id: str,
+    work_root: pathlib.Path,
+) -> str:
+    """Compares timestamps of latest GitHub Draft Release vs Drive LATEST_RUN.json and returns 'github' or 'drive'."""
+    gh_ts = -1.0
+    gh_name = None
+    try:
+        rels = _list_github_audit_releases(repo)
+        if rels:
+            gh_ts = _parse_iso_ts(_extract_release_updated_utc(rels[0]))
+            gh_name = _extract_release_run_name(rels[0])
+    except Exception:
+        pass
+
+    dr_ts = -1.0
+    dr_name = None
+    try:
+        entries = gdrive_ls(folder_id)
+        by_name = {e["name"]: e for e in entries}
+        if "LATEST_RUN.json" in by_name:
+            lp = work_root / "LATEST_RUN_peek.json"
+            gdrive_download(by_name["LATEST_RUN.json"]["id"], str(lp))
+            meta = json.loads(lp.read_text(encoding="utf-8"))
+            dr_ts = _parse_iso_ts(meta.get("updated_utc"))
+            dr_name = str(meta.get("run_name") or "")
+    except Exception:
+        pass
+
+    if dr_ts > gh_ts and dr_ts > 0:
+        print(f"[AUTO] Drive LATEST_RUN ({dr_name}) is newer than GitHub ({gh_name}) -> using Drive.")
+        return "drive"
+    if gh_ts >= dr_ts and gh_ts > 0:
+        print(f"[AUTO] GitHub Draft Release ({gh_name}) is newest (Drive={dr_name}) -> using GitHub.")
+        return "github"
+    return "drive" if dr_name else "github"
+
+
 def main():
-    p = argparse.ArgumentParser(description="ANDRY V5.7 One-Command Remote Audit CLI (GitHub Releases + Google Drive)")
+    p = argparse.ArgumentParser(description="ANDRY V5.7b One-Command Remote Audit CLI (GitHub Releases + Google Drive)")
     p.add_argument("--latest", action="store_true", help="Fetch latest run automatically")
     p.add_argument("--source", default="auto", choices=["auto", "github", "drive"],
-                   help="Remote backend to inspect (auto tries GitHub Draft Releases first, then Drive)")
-    p.add_argument("--run-name", default=None, help="Specific run name (e.g. run_v57_20261221_0900)")
+                   help="Remote backend to inspect (auto compares Drive LATEST_RUN.json vs GitHub Draft Release timestamps)")
+    p.add_argument("--run-name", default=None, help="Specific run name (e.g. run_v57b_20261221_1200)")
     p.add_argument("--local-tar", default=None, help="Inspect an already-downloaded local .tar.gz bundle")
     p.add_argument("--github-repo", default=DEFAULT_GITHUB_REPO)
     p.add_argument("--folder-id", default=DRIVE_RESULTS_FOLDER_ID)
@@ -397,12 +504,19 @@ def main():
         tar_path, _ = fetch_bundle_from_drive(args.folder_id, req_name, work_root)
         unpack_dir = tar_path.parent / "unpacked"
     else:
-        # auto: try GitHub Draft Releases first, fallback to Google Drive
+        if req_name is None:
+            preferred = _choose_freshest_backend(args.github_repo, args.folder_id, work_root)
+        else:
+            preferred = "drive"
+        first_fn = fetch_bundle_from_drive if preferred == "drive" else fetch_bundle_from_github
+        second_fn = fetch_bundle_from_github if preferred == "drive" else fetch_bundle_from_drive
+        first_arg = args.folder_id if preferred == "drive" else args.github_repo
+        second_arg = args.github_repo if preferred == "drive" else args.folder_id
         try:
-            tar_path, _ = fetch_bundle_from_github(args.github_repo, req_name, work_root)
-        except Exception as gh_exc:
-            print(f"[AUTO] GitHub fetch skipped ({gh_exc}) -> falling back to Google Drive...")
-            tar_path, _ = fetch_bundle_from_drive(args.folder_id, req_name, work_root)
+            tar_path, _ = first_fn(first_arg, req_name, work_root)
+        except Exception as exc1:
+            print(f"[AUTO] Primary backend '{preferred}' skipped ({exc1}) -> trying fallback...")
+            tar_path, _ = second_fn(second_arg, req_name, work_root)
         unpack_dir = tar_path.parent / "unpacked"
 
     unpack_dir.mkdir(parents=True, exist_ok=True)

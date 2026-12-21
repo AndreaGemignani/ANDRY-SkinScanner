@@ -132,35 +132,51 @@ def blend_predictions_df(
 
     out["p_expert_a"] = p_a_fus
     out["p_expert_b"] = p_b_fus
+    z_a_fus = a["z_fused"].to_numpy(dtype=np.float64) if "z_fused" in a.columns else sp_logit(clip_prob(p_a_fus))
+    z_b_fus = b["z_fused"].to_numpy(dtype=np.float64) if "z_fused" in b.columns else sp_logit(clip_prob(p_b_fus))
+    out["z_expert_a"] = z_a_fus
+    out["z_expert_b"] = z_b_fus
     out["expert_disagreement"] = np.abs(p_a_fus - p_b_fus)
+    out["expert_logit_disagreement"] = np.abs(z_a_fus - z_b_fus)
     return out
 
 
 def compute_disagreement_risk_coverage_curve(
     df: pd.DataFrame,
     prob_col: str = "p_fused",
-    disagreement_col: str = "expert_disagreement",
+    disagreement_col: str = "expert_logit_disagreement",
     coverages: Sequence[float] = (1.0, 0.95, 0.90, 0.85, 0.80, 0.70),
 ) -> List[Dict[str, float]]:
     """
-    Selective abstention curve guided jointly by inter-architecture disagreement (`|p_A - p_B|`)
-    and proximity to the 98%-sensitivity operating boundary. Abstains first on high-uncertainty
-    lesions where ViT and CNN disagree or sit near the safety threshold.
+    Selective abstention curve guided jointly by proximity to the 98%-sensitivity log-odds boundary
+    and inter-architecture log-odds disagreement (`|z_A - z_B|`):
+        uncertainty = (1.0 + 0.35 * |z_A - z_B|) / (1.0 + |z - z_thr|)
+    Using logit-space disagreement localized around `z_thr` avoids abstaining on unanimously
+    high-probability suspicious lesions (where `|p_A - p_B|` can be large far from `thr98`)
+    while catching borderline lesions where ViT and CNN strongly disagree across the safety margin.
     """
-    if disagreement_col not in df.columns:
+    if disagreement_col in df.columns:
+        z_dis = df[disagreement_col].to_numpy(dtype=np.float64)
+    elif "z_expert_a" in df.columns and "z_expert_b" in df.columns:
+        z_dis = np.abs(df["z_expert_a"].to_numpy(dtype=np.float64) - df["z_expert_b"].to_numpy(dtype=np.float64))
+    elif "p_expert_a" in df.columns and "p_expert_b" in df.columns:
+        za = sp_logit(clip_prob(df["p_expert_a"].to_numpy(dtype=np.float64)))
+        zb = sp_logit(clip_prob(df["p_expert_b"].to_numpy(dtype=np.float64)))
+        z_dis = np.abs(za - zb)
+    elif "expert_disagreement" in df.columns:
+        z_dis = df["expert_disagreement"].to_numpy(dtype=np.float64)
+    else:
         return []
     y = df["target_suspicious"].to_numpy(dtype=np.int8)
     cls = df["class_v3"].to_numpy()
     p = clip_prob(df[prob_col].to_numpy(dtype=np.float64))
     z = sp_logit(p)
-    dis = df[disagreement_col].to_numpy(dtype=np.float64)
     _, thr98 = global_spec_at_sens(y, p, 0.98)
     z_thr = float(sp_logit(np.clip(thr98, CLIP_EPS, 1.0 - CLIP_EPS)))
 
-    # Normalize boundary proximity and disagreement to comparable scales; higher = more uncertain (abstain first)
-    boundary_unc = 1.0 / (1.0 + np.abs(z - z_thr))
-    dis_scale = max(float(np.percentile(dis, 95.0)), 1e-4)
-    uncertainty = 0.50 * boundary_unc + 0.50 * np.clip(dis / dis_scale, 0.0, 2.0)
+    # Higher = more uncertain (abstain first): boundary proximity amplified by inter-backbone logit disagreement
+    margin = np.abs(z - z_thr)
+    uncertainty = (1.0 + 0.35 * np.maximum(z_dis, 0.0)) / (1.0 + margin)
     order = np.argsort(uncertainty)  # keep lowest uncertainty first
     n = len(y)
 

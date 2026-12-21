@@ -243,6 +243,52 @@ def get_preset_config(preset: str) -> V5ExperimentConfig:
         cfg.train.weight_decay_2d = 0.08
         cfg.train.epochs = 4
         return cfg
+    if preset == "v57b_lora":
+        # V5.7b SURGICAL REFINEMENT — VIT (MedSigLIP-448 LoRA rank-8):
+        # Grounded in V5.7 full 6-stage audit (Fold 4 + LOCO VIDIR):
+        # - Keeps all V5.7 wins: sub-domain CCLA (clip=1.15), 3x histo-weighted MEL rank, border attn penalty
+        #   (b_attn 0.122 -> 0.006), ruler/corner immunization (eliminated ruler fixation).
+        # - Fixes MEL_vs_BKL regression (Fold 4 0.8451 -> 0.8327): disables synthetic dark hairs (`hair_p=0.0`),
+        #   softens contrast/gamma jitter (0.07/0.07, p=0.55) to preserve fine BKL/MEL micro-contrast
+        #   (milia-like cysts, comedo openings), and raises hard-pair `mel_bkl_pair_weight` 1.35 -> 1.75.
+        cfg = get_preset_config("v57_lora")
+        cfg.experiment_name = preset
+        cfg.image.artifact_ruler_p = 0.30
+        cfg.image.artifact_corner_vignette_p = 0.25
+        cfg.image.artifact_hair_p = 0.0
+        cfg.image.illuminant_jitter_p = 0.55
+        cfg.image.illuminant_channel_gain_delta = 0.04
+        cfg.image.illuminant_gamma_delta = 0.07
+        cfg.image.illuminant_contrast_delta = 0.07
+        cfg.loss.mel_bkl_pair_weight = 1.75
+        cfg.train.epochs = 4
+        return cfg
+    if preset == "v57b_convnext":
+        # V5.7b SURGICAL REFINEMENT — CONTINUOUS CNN (ConvNeXtV2-Base-22k-384 at 448x448):
+        # Grounded in V5.7 audit: V5.7 cured Ep 2->4 overfitting (b_attn 0.267 -> 0.027, Fold 4 HistoMEL +0.0098)
+        # but over-constrained ConvNeXtV2 on LOCO VIDIR (`train_loss=0.770`, monotonic rising Ep 1->4,
+        # LOCO MEL 0.8840 -> 0.8749). Middle-ground capacity & regularization:
+        # - Unfreezes all 4 stages (`convnext_unfreeze_stages=4`) with LLRD=0.72 so stage_0 adapts gently.
+        # - Balanced DropPath=0.15, head_dropout=0.25, wd=0.06, vision_top_lr=6e-5, 5 epochs.
+        # - Inherits V5.7b hair_p=0.0, milder illuminant/contrast jitter, and `mel_bkl_pair_weight=1.75`.
+        cfg = get_preset_config("v57b_lora")
+        cfg.experiment_name = preset
+        cfg.model.backbone_family = "convnextv2"
+        cfg.model.base_model_id = CONVNEXTV2_MODEL_ID
+        cfg.model.base_model_revision = CONVNEXTV2_MODEL_REVISION
+        cfg.model.lora_rank = 0
+        cfg.model.convnext_unfreeze_stages = 4
+        cfg.model.convnext_drop_path_rate = 0.15
+        cfg.model.head_dropout = 0.25
+        cfg.model.gradient_checkpointing = True
+        cfg.train.vision_top_lr = 6e-5
+        cfg.train.pooler_lr = 1.2e-4
+        cfg.train.head_lr = 2.5e-4
+        cfg.train.chromophore_lr = 2.5e-4
+        cfg.train.llrd_decay = 0.72
+        cfg.train.weight_decay_2d = 0.06
+        cfg.train.epochs = 5
+        return cfg
     if preset == "v5_baseline_pooler":
         # Core V5 upgrade: unfreeze vision.head + gated spatial pool + LLRD + EMA + LogitAdj + MEL Rank + D4 + aspect_crop
         return cfg
@@ -1117,6 +1163,7 @@ def parse_args():
     p = argparse.ArgumentParser(description="ANDRY V5/V5.7 Dermoscopy-Only Trainer")
     p.add_argument("--preset", default="v5_flagship_ccla",
                    choices=["v5_flagship_ccla", "v5_flagship_ccla_lora",
+                            "v57b_lora", "v57b_convnext",
                             "v57_lora", "v57_convnext",
                             "v56_clean_lora", "v56_clean_convnext",
                             "v5_physics_lora", "v5_physics_convnext", "v5_physics_circle_only",

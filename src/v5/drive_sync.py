@@ -47,13 +47,22 @@ def build_audit_summary(
     """Builds a compact (<20 KB) machine-readable audit summary across all runs in work_out_dir."""
     runs_dir = os.path.join(work_out_dir, "runs")
     status_data: Dict[str, Any] = {}
-    sp = status_json_path or os.path.join(work_out_dir, "last_kaggle_run_status.json")
-    if os.path.isfile(sp):
-        try:
-            with open(sp, "r", encoding="utf-8") as f:
-                status_data = json.load(f)
-        except Exception:
-            pass
+    candidates = (
+        [status_json_path]
+        if status_json_path
+        else [
+            os.path.join(work_out_dir, "last_colab_run_status.json"),
+            os.path.join(work_out_dir, "last_kaggle_run_status.json"),
+        ]
+    )
+    for sp in candidates:
+        if sp and os.path.isfile(sp):
+            try:
+                with open(sp, "r", encoding="utf-8") as f:
+                    status_data = json.load(f)
+                break
+            except Exception:
+                pass
 
     runs_summary: Dict[str, Any] = {}
     if os.path.isdir(runs_dir):
@@ -232,6 +241,14 @@ def _read_secret_value(secret_name: str) -> Optional[str]:
             return val.strip()
     except Exception:
         pass
+    try:
+        from google.colab import userdata
+
+        val = userdata.get(secret_name)
+        if val and val.strip():
+            return val.strip()
+    except Exception:
+        pass
     return None
 
 
@@ -251,7 +268,7 @@ def _gh_api_request(
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "ANDRY-SkinScanner-V57-Sync",
+        "User-Agent": "ANDRY-SkinScanner-V57b-Sync",
     }
     data = None
     if json_body is not None:
@@ -278,25 +295,30 @@ def sync_run_to_github_release(
     repo: str = DEFAULT_GITHUB_REPO,
     secret_name: str = "GH_TOKEN",
     draft: bool = True,
+    quiet_if_missing: bool = False,
 ) -> bool:
     """
     Uploads the lightweight audit bundle + summary JSONs to a GitHub Draft Release
-    (tag `audit-<run_name>`) using only Python stdlib + GH_TOKEN (zero external CLI installs).
+    (title `Audit <run_name>`, tag `audit-<run_name>`) using only Python stdlib + GH_TOKEN.
     Draft releases stay 100% hidden from public visitors even on public repositories, while
     remaining readable via authenticated `gh api` / `audit_run.py --latest`.
+    Note: GitHub rewrites draft `tag_name` to `untagged-<hash>`, so existing drafts MUST be
+    matched by `name == f"Audit {run_name}"` as well as `tag_name` to update in place.
     """
     import urllib.parse
 
     token = _read_secret_value(secret_name) or _read_secret_value("GITHUB_TOKEN")
     if not token:
-        print(
-            f"[GH_SYNC] Secret '{secret_name}' non trovato: salto upload automatico su GitHub Release.",
-            flush=True,
-        )
+        if not quiet_if_missing:
+            print(
+                f"[GH_SYNC] Secret '{secret_name}' non trovato: salto upload automatico su GitHub Release.",
+                flush=True,
+            )
         return False
 
     api_base = f"https://api.github.com/repos/{repo}"
     tag_name = f"audit-{run_name}"
+    release_title = f"Audit {run_name}"
     verdicts = {k: v.get("verdict") for k, v in summary.get("runs", {}).items()}
     meta_block = {
         "run_name": run_name,
@@ -309,24 +331,28 @@ def sync_run_to_github_release(
         "verdicts": verdicts,
     }
     body = (
-        "Automated research-only Kaggle audit bundle (not clinically validated).\n\n"
+        "Automated research-only audit bundle (not clinically validated).\n\n"
         "```json\n" + json.dumps(meta_block, indent=2) + "\n```\n"
     )
 
-    # 1. Look up existing draft/published release with matching tag_name
+    # 1. Look up existing draft/published release by title `Audit <run_name>` OR `tag_name`
+    #    (GitHub rewrites Draft Release tag_name to `untagged-<hash>` while preserving `name`).
     st, raw = _gh_api_request(f"{api_base}/releases?per_page=30", token=token, method="GET")
     if st != 200:
         print(f"[GH_SYNC][WARN] Impossibile leggere releases di {repo} (HTTP {st}): {raw[:250]!r}", flush=True)
         return False
 
     releases = json.loads(raw.decode("utf-8"))
-    rel = next((r for r in releases if r.get("tag_name") == tag_name), None)
+    rel = next(
+        (r for r in releases if r.get("name") == release_title or r.get("tag_name") == tag_name),
+        None,
+    )
 
     if rel is None:
         payload = {
             "tag_name": tag_name,
             "target_commitish": summary.get("git_commit") or "v5-flagship",
-            "name": f"Audit {run_name}",
+            "name": release_title,
             "body": body,
             "draft": bool(draft),
             "prerelease": True,
@@ -342,7 +368,7 @@ def sync_run_to_github_release(
             f"{api_base}/releases/{rel_id}",
             token=token,
             method="PATCH",
-            json_body={"body": body, "draft": bool(draft)},
+            json_body={"name": release_title, "body": body, "draft": bool(draft)},
         )
         if st_u == 200:
             rel = json.loads(raw_u.decode("utf-8"))
@@ -355,7 +381,7 @@ def sync_run_to_github_release(
         (tar_path, "application/gzip"),
         (os.path.join(work_out_dir, "audit_summary.json"), "application/json"),
     ]
-    for opt_fn in ("last_kaggle_run_status.json", "ledger.jsonl"):
+    for opt_fn in ("last_colab_run_status.json", "last_kaggle_run_status.json", "ledger.jsonl"):
         p_opt = os.path.join(work_out_dir, opt_fn)
         if os.path.isfile(p_opt):
             upload_files.append((p_opt, "application/json"))
@@ -386,8 +412,96 @@ def sync_run_to_github_release(
 
     if all_ok:
         kind = "Draft Release (privata)" if draft else "Release"
-        print(f"[GH_SYNC] Upload completato su GitHub {kind} '{tag_name}' ({repo})", flush=True)
+        print(f"[GH_SYNC] Upload completato su GitHub {kind} '{release_title}' ({repo})", flush=True)
     return all_ok
+
+
+def _build_latest_run_payload(
+    run_name: str,
+    release: str,
+    tar_path: str,
+    tar_sha: str,
+    summary: Dict[str, Any],
+) -> Dict[str, Any]:
+    return {
+        "schema_version": "v57_latest_run_v1",
+        "updated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "run_name": run_name,
+        "release": release,
+        "git_commit": summary.get("git_commit"),
+        "bundle_filename": os.path.basename(tar_path),
+        "bundle_sha256": tar_sha,
+        "bundle_size_bytes": int(os.path.getsize(tar_path)),
+        "elapsed_hours": summary.get("elapsed_hours"),
+        "stages": summary.get("stages", {}),
+        "error": summary.get("error"),
+        "verdicts": {k: v.get("verdict") for k, v in summary.get("runs", {}).items()},
+    }
+
+
+def _atomic_copy_file(src: str, dst: str) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    tmp = dst + ".tmp"
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
+def sync_run_to_local_drive_dir(
+    work_out_dir: str,
+    run_name: str,
+    tar_path: str,
+    tar_sha: str,
+    summary: Dict[str, Any],
+    drive_local_dir: str,
+    release: str = "v57b",
+) -> bool:
+    """
+    Syncs the lightweight audit bundle, audit_summary.json, status JSON, ledger.jsonl, and
+    LATEST_RUN.json directly into a natively mounted Google Drive directory (e.g. Colab Pro's
+    `/content/drive/MyDrive/skinscanner/results`). Requires ZERO rclone and ZERO GH_TOKEN.
+    """
+    try:
+        os.makedirs(drive_local_dir, exist_ok=True)
+        run_dst = os.path.join(drive_local_dir, run_name)
+        os.makedirs(run_dst, exist_ok=True)
+
+        bundle_fn = os.path.basename(tar_path)
+        _atomic_copy_file(tar_path, os.path.join(run_dst, bundle_fn))
+        _atomic_copy_file(
+            os.path.join(work_out_dir, "audit_summary.json"),
+            os.path.join(run_dst, "audit_summary.json"),
+        )
+        for opt_fn in ("last_colab_run_status.json", "last_kaggle_run_status.json", "ledger.jsonl"):
+            p_opt = os.path.join(work_out_dir, opt_fn)
+            if os.path.isfile(p_opt):
+                _atomic_copy_file(p_opt, os.path.join(run_dst, opt_fn))
+
+        latest_payload = _build_latest_run_payload(
+            run_name=run_name,
+            release=release,
+            tar_path=tar_path,
+            tar_sha=tar_sha,
+            summary=summary,
+        )
+        for lp in (
+            os.path.join(work_out_dir, "LATEST_RUN.json"),
+            os.path.join(drive_local_dir, "LATEST_RUN.json"),
+        ):
+            tmp = lp + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(latest_payload, f, indent=2)
+            os.replace(tmp, lp)
+
+        if hasattr(os, "sync"):
+            os.sync()
+        print(
+            f"[DRIVE_LOCAL_SYNC] Sync completato in {run_dst}/ (+ LATEST_RUN.json | sha256={tar_sha[:12]}...)",
+            flush=True,
+        )
+        return True
+    except Exception as exc:
+        print(f"[DRIVE_LOCAL_SYNC][WARN] Errore sync diretto Drive ({drive_local_dir}): {exc}", flush=True)
+        return False
 
 
 def sync_run_to_drive(
@@ -400,12 +514,14 @@ def sync_run_to_drive(
     secret_name: str = "RCLONE_CONF",
     github_repo: Optional[str] = DEFAULT_GITHUB_REPO,
     github_secret_name: str = "GH_TOKEN",
+    drive_local_dir: Optional[str] = None,
 ) -> bool:
     """
     Rebuilds audit_summary.json + audit bundle tar.gz and syncs them to all configured
     remote backends:
-      1) GitHub Draft Release (if `GH_TOKEN` secret/env is configured) -> zero OAuth, private even on public repos
-      2) Google Drive `skinscanner/results/<run_name>/` (if `RCLONE_CONF` secret/env is configured)
+      1) Native mounted Google Drive directory (Colab Pro `--drive-local-dir`, zero tokens!)
+      2) GitHub Draft Release (if `GH_TOKEN` secret/env is configured) -> private even on public repos
+      3) Google Drive via `rclone` (Kaggle fallback if `RCLONE_CONF` is configured and #1 was not used)
     Never raises on network/secret failure so training runs remain fault-tolerant.
     """
     summary = build_audit_summary(
@@ -417,6 +533,18 @@ def sync_run_to_drive(
     tar_path, tar_sha = build_audit_bundle(work_out_dir=work_out_dir, out_tar_path=out_tar_path)
     sz_mib = os.path.getsize(tar_path) / (1024 ** 2)
     print(f"=== PACCHETTO AUDIT AGGIORNATO: {tar_path} ({sz_mib:.2f} MiB | sha256={tar_sha[:12]}...) ===", flush=True)
+
+    local_drive_ok = False
+    if drive_local_dir:
+        local_drive_ok = sync_run_to_local_drive_dir(
+            work_out_dir=work_out_dir,
+            run_name=run_name,
+            tar_path=tar_path,
+            tar_sha=tar_sha,
+            summary=summary,
+            drive_local_dir=drive_local_dir,
+            release=release,
+        )
 
     gh_ok = False
     if github_repo:
@@ -430,74 +558,71 @@ def sync_run_to_drive(
                 repo=github_repo,
                 secret_name=github_secret_name,
                 draft=True,
+                quiet_if_missing=local_drive_ok,
             )
         except Exception as exc:
             print(f"[GH_SYNC][WARN] Errore imprevisto GitHub sync: {exc}", flush=True)
 
-    drive_ok = False
-    remote = ensure_rclone_ready(secret_name=secret_name)
-    if remote is not None:
-        bundle_fn = os.path.basename(tar_path)
-        latest_payload = {
-            "schema_version": "v57_latest_run_v1",
-            "updated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "run_name": run_name,
-            "release": release,
-            "git_commit": summary.get("git_commit"),
-            "bundle_filename": bundle_fn,
-            "bundle_sha256": tar_sha,
-            "bundle_size_bytes": int(os.path.getsize(tar_path)),
-            "elapsed_hours": summary.get("elapsed_hours"),
-            "stages": summary.get("stages", {}),
-            "error": summary.get("error"),
-            "verdicts": {k: v.get("verdict") for k, v in summary.get("runs", {}).items()},
-        }
-        latest_local = os.path.join(work_out_dir, "LATEST_RUN.json")
-        with open(latest_local, "w", encoding="utf-8") as f:
-            json.dump(latest_payload, f, indent=2)
+    drive_ok = local_drive_ok
+    if not local_drive_ok:
+        remote = ensure_rclone_ready(secret_name=secret_name)
+        if remote is not None:
+            bundle_fn = os.path.basename(tar_path)
+            latest_payload = _build_latest_run_payload(
+                run_name=run_name,
+                release=release,
+                tar_path=tar_path,
+                tar_sha=tar_sha,
+                summary=summary,
+            )
+            latest_local = os.path.join(work_out_dir, "LATEST_RUN.json")
+            with open(latest_local, "w", encoding="utf-8") as f:
+                json.dump(latest_payload, f, indent=2)
 
-        uploads: List[Tuple[str, str]] = [
-            (tar_path, f"{remote}:{run_name}/{bundle_fn}"),
-            (os.path.join(work_out_dir, "audit_summary.json"), f"{remote}:{run_name}/audit_summary.json"),
-            (latest_local, f"{remote}:LATEST_RUN.json"),
-        ]
-        for opt_fn in ("last_kaggle_run_status.json", "ledger.jsonl"):
-            p_opt = os.path.join(work_out_dir, opt_fn)
-            if os.path.isfile(p_opt):
-                uploads.append((p_opt, f"{remote}:{run_name}/{opt_fn}"))
-
-        drive_ok = True
-        for src, dst in uploads:
-            cmd = [
-                "rclone",
-                "copyto",
-                src,
-                dst,
-                "--drive-root-folder-id",
-                folder_id,
-                "--retries",
-                "3",
-                "--low-level-retries",
-                "5",
+            uploads: List[Tuple[str, str]] = [
+                (tar_path, f"{remote}:{run_name}/{bundle_fn}"),
+                (os.path.join(work_out_dir, "audit_summary.json"), f"{remote}:{run_name}/audit_summary.json"),
+                (latest_local, f"{remote}:LATEST_RUN.json"),
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode != 0:
-                drive_ok = False
-                print(f"[DRIVE_SYNC][WARN] Upload fallito per {os.path.basename(src)}: {res.stderr[:300]}", flush=True)
+            for opt_fn in ("last_colab_run_status.json", "last_kaggle_run_status.json", "ledger.jsonl"):
+                p_opt = os.path.join(work_out_dir, opt_fn)
+                if os.path.isfile(p_opt):
+                    uploads.append((p_opt, f"{remote}:{run_name}/{opt_fn}"))
 
-        if drive_ok:
-            print(f"[DRIVE_SYNC] Upload completato in skinscanner/results/{run_name}/ (+ LATEST_RUN.json)", flush=True)
+            drive_ok = True
+            for src, dst in uploads:
+                cmd = [
+                    "rclone",
+                    "copyto",
+                    src,
+                    dst,
+                    "--drive-root-folder-id",
+                    folder_id,
+                    "--retries",
+                    "3",
+                    "--low-level-retries",
+                    "5",
+                ]
+                res = subprocess.run(cmd, capture_output=True, text=True)
+                if res.returncode != 0:
+                    drive_ok = False
+                    print(f"[DRIVE_SYNC][WARN] Upload fallito per {os.path.basename(src)}: {res.stderr[:300]}", flush=True)
+
+            if drive_ok:
+                print(f"[DRIVE_SYNC] Upload completato in skinscanner/results/{run_name}/ (+ LATEST_RUN.json)", flush=True)
 
     return bool(gh_ok or drive_ok)
 
 
 def main():
-    p = argparse.ArgumentParser(description="ANDRY V5.7 Kaggle -> GitHub Draft Release / Google Drive Audit Sync")
+    p = argparse.ArgumentParser(description="ANDRY V5.7b Colab/Kaggle -> Google Drive / GitHub Draft Release Audit Sync")
     p.add_argument("--work-out-dir", required=True)
     p.add_argument("--run-name", required=True)
     p.add_argument("--bundle-path", required=True)
-    p.add_argument("--release", default="v57")
+    p.add_argument("--release", default="v57b")
     p.add_argument("--git-commit", default=None)
+    p.add_argument("--drive-local-dir", default=None,
+                   help="Optional locally mounted Google Drive results dir (e.g. /content/drive/MyDrive/skinscanner/results on Colab)")
     p.add_argument("--folder-id", default=DRIVE_RESULTS_FOLDER_ID)
     p.add_argument("--secret-name", default="RCLONE_CONF")
     p.add_argument("--github-repo", default=DEFAULT_GITHUB_REPO)
@@ -514,6 +639,7 @@ def main():
         secret_name=args.secret_name,
         github_repo=args.github_repo,
         github_secret_name=args.github_secret_name,
+        drive_local_dir=args.drive_local_dir,
     )
 
 

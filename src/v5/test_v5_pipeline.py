@@ -1032,6 +1032,154 @@ def test_v57_ood_hardening_ensemble_and_sync():
     print("[PASS] test_v57_ood_hardening_ensemble_and_sync")
 
 
+def test_v57b_presets_logit_disagreement_and_colab_sync():
+    from src.v5.audit_run import _extract_release_run_name, _extract_release_updated_utc
+    import src.v5.drive_sync as ds_mod
+    from src.v5.eval_ensemble import blend_predictions_df, compute_disagreement_risk_coverage_curve
+    from src.v5.train_v5 import get_preset_config
+
+    # 1. V5.7b surgical presets & governance locks
+    c_cn = get_preset_config("v57b_convnext")
+    c_lo = get_preset_config("v57b_lora")
+    assert c_cn.model.backbone_family == "convnextv2"
+    assert c_cn.model.convnext_unfreeze_stages == 4
+    assert c_cn.model.convnext_drop_path_rate == 0.15
+    assert c_cn.model.head_dropout == 0.25
+    assert c_cn.train.vision_top_lr == 6e-5
+    assert c_cn.train.llrd_decay == 0.72
+    assert c_cn.train.weight_decay_2d == 0.06
+    assert c_cn.train.epochs == 5
+    assert c_lo.model.backbone_family == "medsiglip" and c_lo.model.lora_rank == 8 and c_lo.train.epochs == 4
+    for pcfg in (c_cn, c_lo):
+        assert pcfg.image.enable_artifact_aug is True
+        assert pcfg.image.artifact_ruler_p == 0.30
+        assert pcfg.image.artifact_corner_vignette_p == 0.25
+        assert pcfg.image.artifact_hair_p == 0.0
+        assert pcfg.image.illuminant_jitter_p == 0.55
+        assert pcfg.image.illuminant_gamma_delta == 0.07
+        assert pcfg.image.illuminant_contrast_delta == 0.07
+        assert pcfg.loss.mel_bkl_pair_weight == 1.75
+        assert pcfg.loss.use_subdomain_ccla is True
+        assert pcfg.loss.border_attn_penalty_weight == 0.05
+        assert pcfg.train.allow_pad_training is False
+        assert pcfg.train.allow_isic2018_val_training is False
+
+    # 2. Logit-space disagreement columns + backward compatibility with V5.7 CSVs
+    from src.v5.config import CLASS_ORDER
+    rng = np.random.default_rng(2026)
+    n = 120
+    classes = np.tile(np.array(CLASS_ORDER), n // 8)
+    y_bin = np.isin(classes, ["MEL", "BCC", "AKIEC", "SCC"]).astype(int)
+    z_a = rng.normal(loc=np.where(y_bin == 1, 1.9, -1.9), scale=0.8)
+    z_b = rng.normal(loc=np.where(y_bin == 1, 2.0, -1.8), scale=0.8)
+    p_a = 1.0 / (1.0 + np.exp(-z_a))
+    p_b = 1.0 / (1.0 + np.exp(-z_b))
+
+    def _mk(z, p):
+        d = {
+            "isic_id": [f"ISIC_{k:04d}" for k in range(n)],
+            "v5_group_id": [f"G_{k:04d}" for k in range(n)],
+            "class_v3": classes,
+            "target_suspicious": y_bin,
+            "z_binary": z,
+            "p_binary": p,
+            "z_fused": z,
+            "p_fused": p,
+        }
+        for c in CLASS_ORDER:
+            d[f"z_class_{c}"] = np.where(classes == c, 1.0, -0.5)
+            d[f"p_class_{c}"] = np.where(classes == c, 0.5, 0.5 / 7.0)
+        return pd.DataFrame(d)
+
+    ens = blend_predictions_df(_mk(z_a, p_a), _mk(z_b, p_b), weight_a=0.5, fusion_mode="prob")
+    assert {"z_expert_a", "z_expert_b", "expert_logit_disagreement"}.issubset(set(ens.columns))
+    assert np.allclose(ens["expert_logit_disagreement"].to_numpy(), np.abs(z_a - z_b), atol=1e-6)
+    c_new = compute_disagreement_risk_coverage_curve(ens)
+    c_compat = compute_disagreement_risk_coverage_curve(ens.drop(columns=["z_expert_a", "z_expert_b", "expert_logit_disagreement"]))
+    assert len(c_new) == 6 and len(c_compat) == 6
+    assert abs(c_new[4]["error_rate_at_thr98"] - c_compat[4]["error_rate_at_thr98"]) < 1e-6
+
+    # 3. GitHub Draft Release matching when tag_name is rewritten to `untagged-<hash>` (must PATCH, not duplicate POST)
+    draft_rel = {
+        "id": 777,
+        "draft": True,
+        "tag_name": "untagged-deadbeef1234",
+        "name": "Audit run_v57b_demo",
+        "created_at": "2026-12-21T08:00:00Z",
+        "body": 'msg\n```json\n{"run_name": "run_v57b_demo", "updated_utc": "2026-12-21T09:15:00+00:00"}\n```\n',
+        "upload_url": "https://uploads.github.com/r/777/assets{?name}",
+        "assets": [{"id": 55, "name": "bundle.tar.gz"}],
+    }
+    assert _extract_release_run_name(draft_rel) == "run_v57b_demo"
+    assert _extract_release_updated_utc(draft_rel) == "2026-12-21T09:15:00+00:00"
+
+    with tempfile.TemporaryDirectory() as td:
+        wout = os.path.join(td, "v57b_outputs")
+        rdir = os.path.join(wout, "runs", "demo_run")
+        os.makedirs(rdir, exist_ok=True)
+        with open(os.path.join(wout, "last_colab_run_status.json"), "w", encoding="utf-8") as f:
+            json.dump({"platform": "colab_pro", "git_commit": "abc123", "elapsed_hours": 1.2, "stages": {"9b1": {"returncode": 0}}}, f)
+        with open(os.path.join(rdir, "verification_report.json"), "w", encoding="utf-8") as f:
+            json.dump({"verdict": "PROMOTED", "hard_gates": {}, "raw_metrics": {"roc_auc": 0.945}, "calibrated_metrics": {}, "center_shortcut_diagnostics": {}}, f)
+
+        # 3a. Colab native local Drive dir sync (zero rclone, zero GH_TOKEN)
+        drive_res_dir = os.path.join(td, "drive_results")
+        tar_local = os.path.join(td, "v57b_audit_bundle.tar.gz")
+        ok_local = ds_mod.sync_run_to_drive(
+            work_out_dir=wout,
+            run_name="run_v57b_demo",
+            out_tar_path=tar_local,
+            release="v57b_surgical",
+            git_commit="abc123",
+            github_repo=None,
+            drive_local_dir=drive_res_dir,
+        )
+        assert ok_local is True
+        latest_p = os.path.join(drive_res_dir, "LATEST_RUN.json")
+        assert os.path.isfile(latest_p)
+        latest = json.loads(open(latest_p, encoding="utf-8").read())
+        assert latest["run_name"] == "run_v57b_demo"
+        assert latest["bundle_filename"] == "v57b_audit_bundle.tar.gz"
+        assert os.path.isfile(os.path.join(drive_res_dir, "run_v57b_demo", "v57b_audit_bundle.tar.gz"))
+        assert os.path.isfile(os.path.join(drive_res_dir, "run_v57b_demo", "last_colab_run_status.json"))
+
+        # 3b. Draft Release in-place update by title when tag_name == untagged-*
+        summ = ds_mod.build_audit_summary(wout, run_name="run_v57b_demo", release="v57b_surgical")
+        tar_p, tar_sha = ds_mod.build_audit_bundle(wout, os.path.join(td, "bundle.tar.gz"))
+        calls = []
+
+        def _mock_gh_existing(url, token, method="GET", json_body=None, raw_bytes=None, content_type="application/json", timeout=180):
+            calls.append((method, url, json_body))
+            if method == "GET" and url.endswith("/releases?per_page=30"):
+                return 200, json.dumps([draft_rel]).encode()
+            if method == "PATCH" and url.endswith("/releases/777"):
+                return 200, json.dumps(draft_rel).encode()
+            if method == "DELETE" and url.endswith("/releases/assets/55"):
+                return 204, b""
+            if method == "POST" and "uploads.github.com" in url:
+                return 201, b"{}"
+            raise AssertionError(f"Unexpected GitHub API call: {method} {url}")
+
+        orig_req = ds_mod._gh_api_request
+        orig_tok = os.environ.get("GH_TOKEN")
+        try:
+            ds_mod._gh_api_request = _mock_gh_existing
+            os.environ["GH_TOKEN"] = "fake_unit_test_token"
+            ok_gh = ds_mod.sync_run_to_github_release(wout, "run_v57b_demo", tar_p, tar_sha, summ)
+            assert ok_gh is True
+            assert any(m == "PATCH" and u.endswith("/releases/777") for m, u, _ in calls)
+            assert any(m == "DELETE" and u.endswith("/releases/assets/55") for m, u, _ in calls)
+            assert not any(m == "POST" and u.endswith("/releases") for m, u, _ in calls)
+        finally:
+            ds_mod._gh_api_request = orig_req
+            if orig_tok is None:
+                os.environ.pop("GH_TOKEN", None)
+            else:
+                os.environ["GH_TOKEN"] = orig_tok
+
+    print("[PASS] test_v57b_presets_logit_disagreement_and_colab_sync")
+
+
 if __name__ == "__main__":
     test_v5_clean_splits()
     test_image_and_color_pipeline()
@@ -1041,4 +1189,5 @@ if __name__ == "__main__":
     test_v55_physics_and_convnext()
     test_v56_clean_presets_and_ddp_ranking()
     test_v57_ood_hardening_ensemble_and_sync()
+    test_v57b_presets_logit_disagreement_and_colab_sync()
     print("\nALL V5 TESTS PASSED!")

@@ -90,7 +90,8 @@ DATASET_URLS: Dict[str, Dict[str, str]] = {
         "training_supp_csv": "https://isic-archive.s3.amazonaws.com/dois/10.34970-648456/supplements/training_supp.csv",
     },
     "PH2": {
-        "bundle_zip": "https://zenodo.org/records/17498821/files/PH2.zip",
+        "bundle_zip": "https://zenodo.org/api/records/17498821/files/PH2.zip/content",
+        "bundle_zip_fallback": "https://zenodo.org/records/17498821/files/PH2.zip?download=1",
         "metadata_txt": "https://raw.githubusercontent.com/vikaschouhan/PH2-dataset/master/PH2_dataset.txt",
         "expected_md5": "a37f6a83c777ca861f055fdf49757991",
     },
@@ -214,17 +215,55 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def _download_file(url: str, dst: str, headers: Optional[Dict[str, str]] = None) -> str:
+def _download_file(
+    url: str,
+    dst: str,
+    headers: Optional[Dict[str, str]] = None,
+    fallback_urls: Optional[Sequence[str]] = None,
+    retries: int = 3,
+) -> str:
+    import subprocess
+
     os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    is_zip = dst.lower().endswith(".zip")
     if os.path.isfile(dst) and os.path.getsize(dst) > 0:
-        return dst
-    tmp = dst + ".tmp"
-    req = urllib.request.Request(url, headers=headers or {"User-Agent": "ANDRY-Benchmark-Arena/1.0"})
-    print(f"[DOWNLOAD] {url} -> {dst}", flush=True)
-    with urllib.request.urlopen(req, timeout=300) as resp, open(tmp, "wb") as out_f:
-        shutil.copyfileobj(resp, out_f, length=4 * 1024 * 1024)
-    os.replace(tmp, dst)
-    return dst
+        if not is_zip or zipfile.is_zipfile(dst):
+            return dst
+        print(f"[DOWNLOAD][REPAIR] Removing invalid/truncated zip {dst} ...", flush=True)
+        os.remove(dst)
+
+    urls = [url] + [u for u in (fallback_urls or []) if u and u != url]
+    last_err: Optional[Exception] = None
+    for attempt in range(1, max(1, retries) + 1):
+        cur_url = urls[(attempt - 1) % len(urls)]
+        tmp = dst + ".tmp"
+        print(f"[DOWNLOAD] (try {attempt}/{retries}) {cur_url} -> {dst}", flush=True)
+        try:
+            # Prefer curl for large archives (supports -C - resume & robust TLS/redirects)
+            if is_zip and shutil.which("curl"):
+                cmd = ["curl", "-fsSL", "--retry", "3", "--retry-delay", "3", "-A", "ANDRY-Benchmark-Arena/1.0", "-o", tmp, cur_url]
+                subprocess.run(cmd, check=True)
+            else:
+                req = urllib.request.Request(cur_url, headers=headers or {"User-Agent": "ANDRY-Benchmark-Arena/1.0"})
+                with urllib.request.urlopen(req, timeout=300) as resp, open(tmp, "wb") as out_f:
+                    shutil.copyfileobj(resp, out_f, length=4 * 1024 * 1024)
+            if is_zip and not zipfile.is_zipfile(tmp):
+                sz = os.path.getsize(tmp) if os.path.isfile(tmp) else 0
+                if os.path.isfile(tmp):
+                    os.remove(tmp)
+                raise zipfile.BadZipFile(f"Downloaded file ({sz} bytes) from {cur_url} is not a valid zip archive")
+            os.replace(tmp, dst)
+            return dst
+        except Exception as exc:
+            last_err = exc
+            print(f"[DOWNLOAD][WARN] attempt {attempt} failed: {exc}", flush=True)
+            if os.path.isfile(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            time.sleep(2.0 * attempt)
+    raise RuntimeError(f"Failed to download valid file to {dst} after {retries} attempts: {last_err}")
 
 
 # ---------------------------------------------------------------------------
@@ -431,7 +470,12 @@ def prepare_ph2(data_root: str) -> pd.DataFrame:
 
     bmp_or_img = _find_ph2_imgs()
     if len(bmp_or_img) < 200:
-        pzip = _download_file(DATASET_URLS["PH2"]["bundle_zip"], os.path.join(ds_dir, "PH2.zip"))
+        pzip = _download_file(
+            DATASET_URLS["PH2"]["bundle_zip"],
+            os.path.join(ds_dir, "PH2.zip"),
+            fallback_urls=[DATASET_URLS["PH2"].get("bundle_zip_fallback", "")],
+            retries=4,
+        )
         with zipfile.ZipFile(pzip) as zf:
             zf.extractall(ds_dir)
         bmp_or_img = _find_ph2_imgs()

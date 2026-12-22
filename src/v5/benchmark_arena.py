@@ -873,6 +873,13 @@ def evaluate_benchmark_predictions(df: pd.DataFrame) -> Dict[str, Any]:
         yd = (cls[mask] == dc).astype(np.int8)
         per_danger_auc[dc] = safe_auc(yd, p[mask])
 
+    # Specific high-value dermoscopy mimic pair: MEL vs BKL
+    if "MEL" in present_classes and "BKL" in present_classes:
+        mb_mask = (cls == "MEL") | (cls == "BKL")
+        auc_mel_vs_bkl = safe_auc((cls[mb_mask] == "MEL").astype(np.int8), p[mb_mask])
+    else:
+        auc_mel_vs_bkl = float("nan")
+
     spec95_sim, _ = simultaneous_spec_at_sens(cls, p, target_sens=0.95)
     spec98_sim, _ = simultaneous_spec_at_sens(cls, p, target_sens=0.98)
     spec98_glob, _ = global_spec_at_sens(y, p, target_sens=0.98)
@@ -889,6 +896,7 @@ def evaluate_benchmark_predictions(df: pd.DataFrame) -> Dict[str, Any]:
         "roc_auc": safe_auc(y, p),
         "average_precision": float(average_precision_score(y, p)) if y.min() != y.max() else float("nan"),
         "auc_MEL_vs_lower": per_danger_auc.get("MEL", float("nan")),
+        "auc_MEL_vs_BKL": float(auc_mel_vs_bkl),
         "auc_BCC_vs_lower": per_danger_auc.get("BCC", float("nan")),
         "auc_AKIEC_vs_lower": per_danger_auc.get("AKIEC", float("nan")),
         "auc_SCC_vs_lower": per_danger_auc.get("SCC", float("nan")),
@@ -1093,13 +1101,583 @@ def build_llm_style_leaderboard_markdown(
     return "\n".join(lines) + "\n", rows
 
 
+SCORECARD_MODEL_SPECS: List[Tuple[str, str, str]] = [
+    ("ANDRY_V57b_Ensemble", "ANDRY V5.7b", "ViT+CNN Frozen"),
+    ("DermFM_Zero", "DermFM-Zero", "2026 Derm VLM"),
+    ("DermLIP_PanDerm", "DermLIP", "PanDerm ICCV'25"),
+    ("MedSigLIP_448_ZeroShot", "MedSigLIP-448", "Zero-Shot VLM"),
+    ("MONET", "MONET", "Nat. Med. '24"),
+    ("BiomedCLIP", "BiomedCLIP", "Microsoft VLM"),
+    ("ANDRY_V3B_Final", "ANDRY V3B", "Legacy Final"),
+]
+
+
+def _select_scorecard_columns(
+    ranked_rows: List[Dict[str, Any]],
+    include_individual_v57b: bool = False,
+) -> List[Tuple[str, str, str]]:
+    """
+    Orders columns for the Gemini-style SOTA scorecard table:
+      - Featured model (ANDRY V5.7b Ensemble, or fallback ConvNeXt/LoRA) ALWAYS leftmost
+      - Public SOTA dermoscopy/medical VLMs in the middle
+      - Previous generation ANDRY V3B (Legacy Final) on the far right for generational delta
+    """
+    present = {r["model_key"] for r in ranked_rows}
+    cols: List[Tuple[str, str, str]] = []
+
+    if "ANDRY_V57b_Ensemble" in present:
+        cols.append(("ANDRY_V57b_Ensemble", "ANDRY V5.7b", "ViT+CNN Frozen"))
+        if include_individual_v57b:
+            if "ANDRY_V57b_ConvNeXt" in present:
+                cols.append(("ANDRY_V57b_ConvNeXt", "V5.7b ConvNeXt", "CNN Expert"))
+            if "ANDRY_V57b_LoRA" in present:
+                cols.append(("ANDRY_V57b_LoRA", "V5.7b LoRA", "ViT Expert"))
+    else:
+        for fallback_key, title, sub in (
+            ("ANDRY_V57b_ConvNeXt", "ANDRY V5.7b", "ConvNeXtV2"),
+            ("ANDRY_V57b_LoRA", "ANDRY V5.7b", "MedSigLIP-LoRA"),
+        ):
+            if fallback_key in present:
+                cols.append((fallback_key, title, sub))
+                break
+
+    for mkey, title, sub in SCORECARD_MODEL_SPECS:
+        if mkey == "ANDRY_V57b_Ensemble":
+            continue
+        if mkey in present and all(c[0] != mkey for c in cols):
+            cols.append((mkey, title, sub))
+
+    # Append any custom/extra model keys not in the default registry
+    for r in ranked_rows:
+        mk = r["model_key"]
+        if mk in ("ANDRY_V57b_ConvNeXt", "ANDRY_V57b_LoRA") and not include_individual_v57b:
+            continue
+        if all(c[0] != mk for c in cols):
+            cols.append((mk, r["display_name"], r.get("family", "")))
+
+    return cols
+
+
+def _build_scorecard_row_specs(
+    ranked_rows: List[Dict[str, Any]],
+    main_datasets: Sequence[str] = MAIN_ARENA_DATASETS,
+) -> List[Dict[str, Any]]:
+    """Builds the ordered list of benchmark rows (category, label, sub_metric, extractor, fmt, higher_is_better)."""
+    by_key = {r["model_key"]: r for r in ranked_rows}
+    all_ds = {d for r in ranked_rows for d in r["per_dataset"].keys()}
+    active_main = [d for d in main_datasets if d in all_ds]
+
+    row_specs: List[Dict[str, Any]] = []
+
+    # Group 1: Composite Arena Summary
+    if active_main:
+        n_cohorts = len(active_main)
+        row_specs.extend([
+            {
+                "category": "Arena Index",
+                "benchmark": "Dermoscopy Arena Index",
+                "sub_metric": "Composite",
+                "fmt": "score1",
+                "higher_is_better": True,
+                "get": lambda mk: by_key[mk]["arena_score"] * 100.0 if mk in by_key else float("nan"),
+            },
+            {
+                "category": "Arena Index",
+                "benchmark": "Zero-Leakage Mean AUC",
+                "sub_metric": f"{n_cohorts}-cohort avg",
+                "fmt": "pct1",
+                "higher_is_better": True,
+                "get": lambda mk: by_key[mk]["arena_auc"] * 100.0 if mk in by_key else float("nan"),
+            },
+            {
+                "category": "Arena Index",
+                "benchmark": "Zero-Leakage Mean MEL",
+                "sub_metric": "Melanoma avg",
+                "fmt": "pct1",
+                "higher_is_better": True,
+                "get": lambda mk: by_key[mk]["arena_mel"] * 100.0 if mk in by_key else float("nan"),
+            },
+        ])
+
+    def _ds_getter(ds_name: str, metric_key: str, scale: float = 100.0) -> Callable[[str], float]:
+        def _fn(mk: str) -> float:
+            if mk not in by_key or ds_name not in by_key[mk]["per_dataset"]:
+                return float("nan")
+            v = by_key[mk]["per_dataset"][ds_name].get(metric_key, float("nan"))
+            return float(v) * scale if (v is not None and math.isfinite(float(v))) else float("nan")
+        return _fn
+
+    # Group 2: MILK10k Dermoscopy (July 2025, 95.7% histopathology, 8 classes)
+    if "MILK10k_Derm" in all_ds:
+        row_specs.extend([
+            {
+                "category": "MILK10k",
+                "benchmark": "MILK10k Dermoscopy",
+                "sub_metric": "ROC-AUC",
+                "fmt": "pct1",
+                "higher_is_better": True,
+                "get": _ds_getter("MILK10k_Derm", "roc_auc"),
+            },
+            {
+                "category": "MILK10k",
+                "benchmark": "MILK10k Melanoma",
+                "sub_metric": "MEL AUC",
+                "fmt": "pct1",
+                "higher_is_better": True,
+                "get": _ds_getter("MILK10k_Derm", "auc_MEL_vs_lower"),
+            },
+            {
+                "category": "MILK10k",
+                "benchmark": "MILK10k MEL vs BKL",
+                "sub_metric": "Mimic Pair",
+                "fmt": "pct1",
+                "higher_is_better": True,
+                "get": _ds_getter("MILK10k_Derm", "auc_MEL_vs_BKL"),
+            },
+            {
+                "category": "MILK10k",
+                "benchmark": "MILK10k Triage",
+                "sub_metric": "Spec@98% sim",
+                "fmt": "pct1",
+                "higher_is_better": True,
+                "get": _ds_getter("MILK10k_Derm", "spec98_simul"),
+            },
+            {
+                "category": "MILK10k",
+                "benchmark": "MILK10k Multi-Class",
+                "sub_metric": "Bal-Acc (8-cls)",
+                "fmt": "pct1",
+                "higher_is_better": True,
+                "get": _ds_getter("MILK10k_Derm", "balanced_accuracy"),
+            },
+        ])
+
+    # Group 3: ISIC 2018 Official Test (n=1,512, 7 classes)
+    if "ISIC2018_Test" in all_ds:
+        row_specs.extend([
+            {
+                "category": "ISIC 2018",
+                "benchmark": "ISIC 2018 Test",
+                "sub_metric": "ROC-AUC",
+                "fmt": "pct1",
+                "higher_is_better": True,
+                "get": _ds_getter("ISIC2018_Test", "roc_auc"),
+            },
+            {
+                "category": "ISIC 2018",
+                "benchmark": "ISIC 2018 Melanoma",
+                "sub_metric": "MEL AUC",
+                "fmt": "pct1",
+                "higher_is_better": True,
+                "get": _ds_getter("ISIC2018_Test", "auc_MEL_vs_lower"),
+            },
+            {
+                "category": "ISIC 2018",
+                "benchmark": "ISIC 2018 MEL vs BKL",
+                "sub_metric": "Mimic Pair",
+                "fmt": "pct1",
+                "higher_is_better": True,
+                "get": _ds_getter("ISIC2018_Test", "auc_MEL_vs_BKL"),
+            },
+            {
+                "category": "ISIC 2018",
+                "benchmark": "ISIC 2018 Triage",
+                "sub_metric": "Spec@98% sim",
+                "fmt": "pct1",
+                "higher_is_better": True,
+                "get": _ds_getter("ISIC2018_Test", "spec98_simul"),
+            },
+            {
+                "category": "ISIC 2018",
+                "benchmark": "ISIC 2018 Multi-Class",
+                "sub_metric": "Bal-Acc (7-cls)",
+                "fmt": "pct1",
+                "higher_is_better": True,
+                "get": _ds_getter("ISIC2018_Test", "balanced_accuracy"),
+            },
+        ])
+
+    # Group 4: PH2 Portugal Dermoscopy (n=200)
+    if "PH2" in all_ds:
+        row_specs.extend([
+            {
+                "category": "PH2",
+                "benchmark": "PH2 Dermoscopy",
+                "sub_metric": "MEL AUC",
+                "fmt": "pct1",
+                "higher_is_better": True,
+                "get": _ds_getter("PH2", "auc_MEL_vs_lower"),
+            },
+            {
+                "category": "PH2",
+                "benchmark": "PH2 Triage",
+                "sub_metric": "Spec@98%",
+                "fmt": "pct1",
+                "higher_is_better": True,
+                "get": _ds_getter("PH2", "spec98_global"),
+            },
+        ])
+
+    # Group 5: Legacy Continuity (ISIC2018 Val n=193, excluded from Arena Index)
+    if "ISIC2018_Val_Legacy" in all_ds:
+        row_specs.extend([
+            {
+                "category": "Legacy*",
+                "benchmark": "ISIC 2018 Val*",
+                "sub_metric": "ROC-AUC (n=193)",
+                "fmt": "pct1",
+                "higher_is_better": True,
+                "get": _ds_getter("ISIC2018_Val_Legacy", "roc_auc"),
+            },
+            {
+                "category": "Legacy*",
+                "benchmark": "ISIC 2018 Val MEL*",
+                "sub_metric": "MEL AUC (n=193)",
+                "fmt": "pct1",
+                "higher_is_better": True,
+                "get": _ds_getter("ISIC2018_Val_Legacy", "auc_MEL_vs_lower"),
+            },
+        ])
+
+    return row_specs
+
+
+def _fmt_scorecard_val(val: float, fmt: str) -> str:
+    if val is None or not math.isfinite(float(val)):
+        return "—"
+    v = float(val)
+    if fmt == "score1":
+        return f"{v:.1f}"
+    if fmt == "pct1":
+        return f"{v:.1f}%"
+    return f"{v:.2f}"
+
+
+def render_gemini_style_scorecard_table(
+    ranked_rows: List[Dict[str, Any]],
+    out_dir: str,
+    main_datasets: Sequence[str] = MAIN_ARENA_DATASETS,
+    include_individual_v57b: bool = False,
+    filename_prefix: str = "fig0_sota_scorecard_table",
+) -> List[str]:
+    """
+    Renders a clean Gemini / DeepMind-style minimal white SOTA benchmark scorecard table:
+      - Featured model (ANDRY V5.7b Ensemble) placed in the leftmost model column framed in Google Blue (#4285F4)
+      - Soft sky-blue cell fill (#93C9FA) whenever ANDRY V5.7b leads a row
+      - Soft cool-grey cell fill (#E5E9F0) on the winning competitor cell whenever another model leads a row
+      - Saves 300-DPI PNG, vector PDF, and standalone HTML in `out_dir`.
+    """
+    import html as html_lib
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Rectangle
+
+    os.makedirs(out_dir, exist_ok=True)
+    cols = _select_scorecard_columns(ranked_rows, include_individual_v57b=include_individual_v57b)
+    row_specs = _build_scorecard_row_specs(ranked_rows, main_datasets=main_datasets)
+    if not cols or not row_specs:
+        return []
+
+    n_models = len(cols)
+    n_rows = len(row_specs)
+
+    # Evaluate numeric matrix (n_rows x n_models) and determine row winners
+    vals_mat = np.full((n_rows, n_models), np.nan, dtype=np.float64)
+    row_best = np.full(n_rows, np.nan, dtype=np.float64)
+    for r_idx, spec in enumerate(row_specs):
+        for c_idx, (mk, _, _) in enumerate(cols):
+            vals_mat[r_idx, c_idx] = spec["get"](mk)
+        finite = vals_mat[r_idx, np.isfinite(vals_mat[r_idx])]
+        if len(finite) > 0:
+            row_best[r_idx] = float(np.max(finite) if spec["higher_is_better"] else np.min(finite))
+
+    # --- 1. High-resolution Matplotlib vector-patch PNG + PDF ---
+    cat_w = 1.65
+    bench_w = 4.65
+    model_w = 2.05 if n_models <= 7 else max(1.75, 14.3 / n_models)
+    total_w = cat_w + bench_w + n_models * model_w
+
+    hdr_h = 1.02
+    row_h = 0.58
+    foot_h = 0.78
+    top_pad = 0.35
+    total_h = top_pad + hdr_h + n_rows * row_h + foot_h
+
+    fig_w = total_w * 0.88
+    fig_h = total_h * 0.84
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h), dpi=300)
+    fig.patch.set_facecolor("#FFFFFF")
+    ax.set_facecolor("#FFFFFF")
+    ax.set_xlim(-0.35, total_w + 0.35)
+    ax.set_ylim(-foot_h, hdr_h + n_rows * row_h + top_pad)
+    ax.axis("off")
+
+    x_cat = 0.0
+    x_bench = x_cat + cat_w
+    x_models = [x_bench + bench_w + i * model_w for i in range(n_models)]
+    y_table_top = n_rows * row_h + hdr_h
+    y_hdr_bot = n_rows * row_h
+
+    BLUE_BORDER = "#4285F4"
+    BLUE_WIN_FILL = "#93C9FA"
+    GREY_WIN_FILL = "#E5E9F0"
+    LINE_GREY = "#D1D5DB"
+    LINE_DARK = "#4B5563"
+    TEXT_DARK = "#111827"
+    TEXT_MUTED = "#5F6368"
+
+    # Header labels
+    ax.text(
+        x_bench + 0.08, y_hdr_bot + hdr_h * 0.42,
+        "Benchmark",
+        ha="left", va="center", fontsize=10.2, fontweight="bold", color=TEXT_DARK,
+        family="DejaVu Sans",
+    )
+    for c_idx, (_, title, subtitle) in enumerate(cols):
+        cx = x_models[c_idx] + model_w * 0.5
+        is_hero = (c_idx == 0)
+        ax.text(
+            cx, y_hdr_bot + hdr_h * 0.62,
+            title,
+            ha="center", va="center",
+            fontsize=10.2 if is_hero else 9.6,
+            fontweight="bold",
+            color=TEXT_DARK,
+            family="DejaVu Sans",
+        )
+        if subtitle:
+            ax.text(
+                cx, y_hdr_bot + hdr_h * 0.28,
+                subtitle,
+                ha="center", va="center",
+                fontsize=8.0,
+                fontweight="normal",
+                color="#1E293B" if is_hero else TEXT_MUTED,
+                family="DejaVu Sans",
+            )
+
+    # Rows (top to bottom)
+    prev_cat = None
+    for r_idx, spec in enumerate(row_specs):
+        y_top = (n_rows - r_idx) * row_h
+        y_bot = y_top - row_h
+        y_mid = (y_top + y_bot) * 0.5
+        cat = spec["category"]
+        is_new_group = (cat != prev_cat)
+        prev_cat = cat
+
+        # Cell fills
+        best_v = row_best[r_idx]
+        for c_idx in range(n_models):
+            v = vals_mat[r_idx, c_idx]
+            is_best = math.isfinite(v) and math.isfinite(best_v) and abs(v - best_v) <= 1e-4
+            if is_best:
+                fill_col = BLUE_WIN_FILL if c_idx == 0 else GREY_WIN_FILL
+                ax.add_patch(
+                    Rectangle(
+                        (x_models[c_idx], y_bot),
+                        model_w,
+                        row_h,
+                        facecolor=fill_col,
+                        edgecolor="none",
+                        zorder=1,
+                    )
+                )
+
+        # Horizontal separator line
+        if r_idx > 0:
+            line_x0 = x_cat if is_new_group else x_bench
+            ax.plot(
+                [line_x0, total_w],
+                [y_top, y_top],
+                color=LINE_GREY,
+                linewidth=0.85,
+                zorder=2,
+            )
+
+        # Category label on first row of each section
+        if is_new_group:
+            ax.text(
+                x_cat + 0.04, y_mid,
+                cat,
+                ha="left", va="center",
+                fontsize=8.8,
+                color=TEXT_MUTED,
+                family="DejaVu Sans",
+                zorder=3,
+            )
+
+        # Benchmark name (left) & sub-metric tag (right-aligned inside benchmark column)
+        ax.text(
+            x_bench + 0.08, y_mid,
+            spec["benchmark"],
+            ha="left", va="center",
+            fontsize=9.5,
+            fontweight="normal",
+            color=TEXT_DARK,
+            family="DejaVu Sans",
+            zorder=3,
+        )
+        if spec.get("sub_metric"):
+            ax.text(
+                x_models[0] - 0.22, y_mid,
+                spec["sub_metric"],
+                ha="right", va="center",
+                fontsize=8.3,
+                color=TEXT_MUTED,
+                family="DejaVu Sans",
+                zorder=3,
+            )
+
+        # Numeric values
+        for c_idx in range(n_models):
+            v = vals_mat[r_idx, c_idx]
+            txt = _fmt_scorecard_val(v, spec["fmt"])
+            is_best = math.isfinite(v) and math.isfinite(best_v) and abs(v - best_v) <= 1e-4
+            ax.text(
+                x_models[c_idx] + model_w * 0.5, y_mid,
+                txt,
+                ha="center", va="center",
+                fontsize=9.8,
+                fontweight="bold" if is_best else "normal",
+                color=TEXT_DARK if math.isfinite(v) else TEXT_MUTED,
+                family="DejaVu Sans",
+                zorder=3,
+            )
+
+    # Header bottom rule & table bottom rule
+    ax.plot([x_cat, total_w], [y_hdr_bot, y_hdr_bot], color=LINE_DARK, linewidth=0.95, zorder=4)
+    ax.plot([x_cat, total_w], [0.0, 0.0], color=LINE_DARK, linewidth=1.05, zorder=4)
+
+    # Crisp Google-Blue outline enclosing the entire leftmost hero column (ANDRY V5.7b)
+    ax.add_patch(
+        Rectangle(
+            (x_models[0], 0.0),
+            model_w,
+            y_table_top,
+            facecolor="none",
+            edgecolor=BLUE_BORDER,
+            linewidth=1.65,
+            zorder=6,
+        )
+    )
+
+    # Footnote bottom-left (exact reference style)
+    has_legacy = any("Legacy" in s["category"] for s in row_specs)
+    legacy_note = " *ISIC 2018 Validation (n=193) shown for V3B continuity only and excluded from Arena Index." if has_legacy else ""
+    footnote = (
+        "Scores are ROC-AUC / MEL-AUC (%) unless otherwise noted. "
+        "Strictly research-only (not clinically validated); 0% train overlap verified; zero smartphone/PAD datasets."
+        + legacy_note
+    )
+    ax.text(
+        x_cat + 0.02, -foot_h * 0.56,
+        footnote,
+        ha="left", va="center",
+        fontsize=8.2,
+        color=TEXT_MUTED,
+        family="DejaVu Sans",
+    )
+
+    png_path = os.path.join(out_dir, f"{filename_prefix}.png")
+    pdf_path = os.path.join(out_dir, f"{filename_prefix}.pdf")
+    fig.savefig(png_path, dpi=300, bbox_inches="tight", pad_inches=0.25, facecolor="#FFFFFF")
+    fig.savefig(pdf_path, format="pdf", bbox_inches="tight", pad_inches=0.25, facecolor="#FFFFFF")
+    plt.close(fig)
+
+    # --- 2. Standalone Google-white HTML scorecard ---
+    html_rows: List[str] = []
+    prev_cat = None
+    for r_idx, spec in enumerate(row_specs):
+        cat = spec["category"].replace("\n", " ")
+        is_new_group = (cat != prev_cat)
+        prev_cat = cat
+        cat_txt = html_lib.escape(cat) if is_new_group else ""
+        tr_cls = ' class="new-group"' if (is_new_group and r_idx > 0) else ""
+        tds = [
+            f'<td class="cat">{cat_txt}</td>',
+            f'<td class="bench"><span class="bname">{html_lib.escape(spec["benchmark"])}</span>'
+            f'<span class="bsub">{html_lib.escape(spec.get("sub_metric", ""))}</span></td>',
+        ]
+        best_v = row_best[r_idx]
+        for c_idx in range(n_models):
+            v = vals_mat[r_idx, c_idx]
+            txt = html_lib.escape(_fmt_scorecard_val(v, spec["fmt"]))
+            is_best = math.isfinite(v) and math.isfinite(best_v) and abs(v - best_v) <= 1e-4
+            cls_list = ["val"]
+            if c_idx == 0:
+                cls_list.append("hero-col")
+                if is_best:
+                    cls_list.append("hero-win")
+            elif is_best:
+                cls_list.append("comp-win")
+            tds.append(f'<td class="{" ".join(cls_list)}">{txt}</td>')
+        html_rows.append(f"<tr{tr_cls}>" + "".join(tds) + "</tr>")
+
+    ths = ['<th class="cat-h"></th>', '<th class="bench-h">Benchmark</th>']
+    for c_idx, (_, title, subtitle) in enumerate(cols):
+        hcls = "hero-col hero-hdr" if c_idx == 0 else "comp-hdr"
+        sub_html = f'<div class="hsub">{html_lib.escape(subtitle)}</div>' if subtitle else ""
+        ths.append(f'<th class="{hcls}"><div class="htitle">{html_lib.escape(title)}</div>{sub_html}</th>')
+
+    html_doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>ANDRY V5.7b — Dermoscopy SOTA Benchmark Scorecard</title>
+<style>
+  body {{ margin: 0; padding: 36px 42px; background: #FFFFFF; color: #111827; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; }}
+  .wrap {{ max-width: 1380px; margin: 0 auto; }}
+  table {{ width: 100%; border-collapse: collapse; table-layout: fixed; }}
+  th, td {{ padding: 11px 12px; font-size: 13.5px; }}
+  thead th {{ border-bottom: 1.5px solid #4B5563; vertical-align: middle; text-align: center; font-weight: 600; padding: 14px 10px; }}
+  thead th.bench-h {{ text-align: left; padding-left: 8px; width: 25%; }}
+  thead th.cat-h {{ width: 11%; }}
+  .htitle {{ font-size: 14px; font-weight: 700; color: #111827; }}
+  .hsub {{ font-size: 11.5px; font-weight: 400; color: #5F6368; margin-top: 2px; }}
+  tbody td {{ border-bottom: 1px solid #D1D5DB; }}
+  tbody tr:last-child td {{ border-bottom: 1.5px solid #4B5563; }}
+  td.cat {{ color: #5F6368; font-size: 12px; border-bottom-color: transparent; vertical-align: middle; }}
+  tr.new-group td.cat {{ border-top: 1px solid #D1D5DB; }}
+  tbody tr:last-child td.cat {{ border-bottom: 1.5px solid #4B5563; }}
+  td.bench {{ padding-left: 8px; padding-right: 16px; }}
+  .bname {{ color: #111827; font-weight: 500; }}
+  .bsub {{ float: right; color: #5F6368; font-size: 12px; margin-top: 1px; }}
+  td.val {{ text-align: center; font-variant-numeric: tabular-nums; color: #1F2937; }}
+  .hero-col {{ border-left: 2px solid #4285F4 !important; border-right: 2px solid #4285F4 !important; }}
+  .hero-hdr {{ border-top: 2px solid #4285F4 !important; }}
+  tbody tr:last-child td.hero-col {{ border-bottom: 2px solid #4285F4 !important; }}
+  td.hero-win {{ background: #93C9FA; font-weight: 700; color: #111827; }}
+  td.comp-win {{ background: #E5E9F0; font-weight: 700; color: #111827; }}
+  .footnote {{ margin-top: 18px; font-size: 12px; color: #5F6368; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <table>
+    <thead><tr>{"".join(ths)}</tr></thead>
+    <tbody>{"".join(html_rows)}</tbody>
+  </table>
+  <div class="footnote">{html_lib.escape(footnote)}</div>
+</div>
+</body>
+</html>
+"""
+    html_path = os.path.join(out_dir, f"{filename_prefix}.html")
+    with open(html_path, "w", encoding="utf-8") as f:
+        f.write(html_doc)
+
+    return [png_path, pdf_path, html_path]
+
+
 def generate_benchmark_figures(
     ranked_rows: List[Dict[str, Any]],
     results: Dict[str, Dict[str, Dict[str, Any]]],
     out_dir: str,
     main_datasets: Sequence[str] = MAIN_ARENA_DATASETS,
 ) -> List[str]:
-    """Generates 3 publication-grade 300-DPI PNG charts in `out_dir` (headless matplotlib)."""
+    """Generates Gemini-style SOTA scorecard table (PNG+PDF+HTML) plus 3 publication-grade 300-DPI PNG charts."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -1109,6 +1687,14 @@ def generate_benchmark_figures(
     active_main = [d for d in main_datasets if any(d in r["per_dataset"] for r in ranked_rows)]
     if not ranked_rows or not active_main:
         return saved
+
+    # --- Figure 0: Gemini / DeepMind-Style SOTA Scorecard Table (ANDRY V5.7b leftmost!) ---
+    saved.extend(
+        render_gemini_style_scorecard_table(
+            ranked_rows, out_dir=out_dir, main_datasets=main_datasets,
+            include_individual_v57b=False, filename_prefix="fig0_sota_scorecard_table",
+        )
+    )
 
     # --- Figure 1: LLM-Style SOTA Leaderboard Score Matrix Heatmap ---
     col_labels = ["Arena Avg"]
@@ -1278,7 +1864,7 @@ def main():
     p.add_argument("--v57b-lora-ckpt", default=None, help="Path to frozen V5.7b LoRA checkpoint (.pt)")
     p.add_argument("--v57b-convnext-ckpt", default=None, help="Path to frozen V5.7b ConvNeXtV2 checkpoint (.pt)")
     p.add_argument("--v3b-ckpt", default=None, help="Path to V3B_SOURCE_FINAL_V1.pt (auto-downloaded from HF if omitted)")
-    p.add_argument("--ensemble-fusion", default="prob", choices=["prob", "logit"])
+    p.add_argument("--ensemble-fusion", default="logit", choices=["prob", "logit"])
     p.add_argument("--ensemble-weight-lora", type=float, default=0.50)
     p.add_argument("--tta-mode", default="d4_4_roi8020")
     p.add_argument("--val-legacy-zip", default="/content/drive/MyDrive/skinscanner/validation/BBB-ISIC2018_Task3_Validation_Input.zip")

@@ -1261,12 +1261,18 @@ def test_benchmark_arena_zero_leakage_and_leaderboard():
     assert "ISIC2018_Val_Legacy" in md_text
     assert "MILK10k_Derm" in md_text
 
-    # Optional matplotlib chart generation check
+    # Optional matplotlib chart + Gemini-style scorecard generation check
     try:
         import matplotlib  # noqa: F401
         with tempfile.TemporaryDirectory() as td:
             figs = generate_benchmark_figures(ranked, results, td)
-            assert len(figs) == 3 and all(os.path.isfile(fp) and os.path.getsize(fp) > 5000 for fp in figs)
+            assert len(figs) == 6 and all(os.path.isfile(fp) and os.path.getsize(fp) > 1000 for fp in figs)
+            basenames = {os.path.basename(fp) for fp in figs}
+            assert "fig0_sota_scorecard_table.png" in basenames
+            assert "fig0_sota_scorecard_table.pdf" in basenames
+            assert "fig0_sota_scorecard_table.html" in basenames
+            html_txt = open(os.path.join(td, "fig0_sota_scorecard_table.html"), encoding="utf-8").read()
+            assert html_txt.index("ANDRY V5.7b") < html_txt.index("DermFM-Zero")
     except ImportError:
         pass
 

@@ -828,6 +828,14 @@ def predict_zeroshot_openclip(
     import open_clip
     import torch
     import torch.nn.functional as F
+    try:
+        from transformers import PreTrainedTokenizerBase
+        if not hasattr(PreTrainedTokenizerBase, "batch_encode_plus"):
+            def _compat_batch_encode_plus(self, batch_text_or_text_pairs, **kwargs):
+                return self(batch_text_or_text_pairs, **kwargs)
+            PreTrainedTokenizerBase.batch_encode_plus = _compat_batch_encode_plus
+    except Exception:
+        pass
 
     hub_ref = hf_hub_id if hf_hub_id.startswith("hf-hub:") else f"hf-hub:{hf_hub_id}"
     model, _, preprocess = open_clip.create_model_and_transforms(hub_ref)

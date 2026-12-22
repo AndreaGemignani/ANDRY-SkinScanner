@@ -90,9 +90,9 @@ def main() -> int:
         (prov_dir / "convnext_sha256.json", "provenance/convnext_sha256.json"),
         (lockbox_path, "metrics/lockbox_fold5_ensemble_verification_report.json"),
         (repo_root / "docs" / "benchmark" / "leaderboard_7Models.md", "metrics/sota_benchmark_arena_leaderboard.md"),
-        (repo_root / "docs" / "assets" / "gemi_v5_sota_scorecard.png", "assets/gemi_v5_sota_scorecard.png"),
-        (repo_root / "docs" / "assets" / "gemi_v5_pipeline_walkthrough.png", "assets/gemi_v5_pipeline_walkthrough.png"),
-        (repo_root / "docs" / "assets" / "gemi_v5_forensic_matrix.png", "assets/gemi_v5_forensic_matrix.png"),
+        (repo_root / "docs" / "assets" / "gemi_v5_sota_scorecard.png", "docs/assets/gemi_v5_sota_scorecard.png"),
+        (repo_root / "docs" / "assets" / "gemi_v5_pipeline_walkthrough.png", "docs/assets/gemi_v5_pipeline_walkthrough.png"),
+        (repo_root / "docs" / "assets" / "gemi_v5_forensic_matrix.png", "docs/assets/gemi_v5_forensic_matrix.png"),
         (repo_root / "docs" / "GEMI_V5_Technical_Report.md", "docs/GEMI_V5_Technical_Report.md"),
         (repo_root / "docs" / "ANDRY_V57b_Pipeline_Inferenza_e_Simulazione_Visiva.pdf", "docs/GEMI_V5_Pipeline_Visual_Simulation.pdf"),
     ]

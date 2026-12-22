@@ -596,27 +596,29 @@ def predict_andry_v5_checkpoint(
     ckpt_path: str,
     manifest_df: pd.DataFrame,
     tta_mode: str = "d4_4_roi8020",
-    batch_size: int = 16,
+    batch_size: int = 12,
     device: str = "cuda",
 ) -> Tuple[pd.DataFrame, str]:
-    """Runs bit-exact inference for any frozen ANDRY V5 / V5.7b checkpoint (`best_v5_model.pt` or `V5_SOURCE_FINAL.pt`)."""
+    """Runs bit-exact inference for any frozen GEMI V5 / V5.7b checkpoint (`best_v5_model.pt` or `V5_SOURCE_FINAL.pt`)."""
     import torch
     from .model import build_v5_model
+
+    torch_device = torch.device(device)
+    use_bf16 = torch_device.type == "cuda" and torch.cuda.is_bf16_supported()
+    amp_dtype = torch.bfloat16 if use_bf16 else (torch.float16 if torch_device.type == "cuda" else torch.float32)
 
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg = V5ExperimentConfig.from_dict(ckpt["config"])
     cfg.model.gradient_checkpointing = False
-    model = build_v5_model(cfg.model)
+    model = build_v5_model(cfg.model, autocast_dtype=amp_dtype, device=torch_device)
     model.load_trainable_state_dict(ckpt["trainable_state_dict"])
-    model.to(device)
+    model.to(torch_device)
     model.eval()
 
     # External benchmarks are raw dermoscopy images -> apply full preprocessing (border crop + SoG + tight FOV)
     tf = DermoscopicTransform(cfg.image, is_train=False, skip_base_preprocess=False)
     view_weights = np.asarray(get_tta_view_weights(tta_mode), dtype=np.float64)
     n_views = len(view_weights)
-    use_bf16 = device.startswith("cuda") and torch.cuda.is_bf16_supported()
-    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
 
     paths = manifest_df["image_path"].tolist()
     z_bin_all, z_aux_all = [], []
@@ -628,8 +630,8 @@ def predict_andry_v5_checkpoint(
                 im = Image.open(p).convert("RGB")
                 views = tf.build_tta_views(im, tta_mode=tta_mode)
                 view_tensors.extend(views)
-            x = torch.stack(view_tensors, dim=0).to(device, non_blocking=True)
-            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=device.startswith("cuda")):
+            x = torch.stack(view_tensors, dim=0).to(torch_device, non_blocking=True)
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=torch_device.type == "cuda"):
                 out = model(x)
             zb = out["binary_logit"].float().cpu().numpy().reshape(len(batch_paths), n_views)
             za = out["aux_logits"].float().cpu().numpy().reshape(len(batch_paths), n_views, len(CLASS_ORDER))
@@ -641,7 +643,7 @@ def predict_andry_v5_checkpoint(
     q_aux = softmax(z_aux, axis=1)
     p_bin = expit(z_bin)
     del model
-    if device.startswith("cuda"):
+    if torch_device.type == "cuda":
         torch.cuda.empty_cache()
 
     df_pred = _probs_to_pred_df(
@@ -800,18 +802,26 @@ def predict_zeroshot_openclip(
     Zero-shot dermoscopy inference for OpenCLIP-hosted SOTA VLMs:
       - `hf-hub:redlessone/DermFM-Zero` (uses bundled open_clip fork via DERMFM_ZERO_SRC)
       - `hf-hub:redlessone/DermLIP_PanDerm-base-w-PubMed-256`
-      - `hf-hub:microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224`
+      - `hf-hub:microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224` (upstream open_clip_torch)
     """
     import sys
 
     dermfm_src = os.environ.get("DERMFM_ZERO_SRC")
+    abs_fork = os.path.abspath(dermfm_src) if (dermfm_src and os.path.isdir(dermfm_src)) else None
     needs_fork = any(k in hf_hub_id for k in ("DermFM-Zero", "DermLIP_PanDerm", "PanDerm"))
-    if needs_fork and dermfm_src and os.path.isdir(dermfm_src):
-        if dermfm_src not in sys.path:
-            sys.path.insert(0, dermfm_src)
-        # Ensure we bind to the bundled open_clip fork rather than an already-imported upstream module
+
+    # Strictly isolate DermFM-Zero's bundled open_clip fork from upstream open_clip_torch (BiomedCLIP)
+    if needs_fork and abs_fork:
+        if abs_fork not in sys.path:
+            sys.path.insert(0, abs_fork)
         loaded = sys.modules.get("open_clip")
-        if loaded is not None and not str(getattr(loaded, "__file__", "")).startswith(os.path.abspath(dermfm_src)):
+        if loaded is not None and not str(getattr(loaded, "__file__", "")).startswith(abs_fork):
+            for mod_k in [k for k in list(sys.modules.keys()) if k == "open_clip" or k.startswith("open_clip.")]:
+                del sys.modules[mod_k]
+    elif abs_fork:
+        sys.path[:] = [p for p in sys.path if os.path.abspath(p) != abs_fork]
+        loaded = sys.modules.get("open_clip")
+        if loaded is not None and str(getattr(loaded, "__file__", "")).startswith(abs_fork):
             for mod_k in [k for k in list(sys.modules.keys()) if k == "open_clip" or k.startswith("open_clip.")]:
                 del sys.modules[mod_k]
 
@@ -895,8 +905,24 @@ def evaluate_benchmark_predictions(df: pd.DataFrame) -> Dict[str, Any]:
     else:
         auc_mel_vs_bkl = float("nan")
 
-    spec95_sim, _ = simultaneous_spec_at_sens(cls, p, target_sens=0.95)
-    spec98_sim, _ = simultaneous_spec_at_sens(cls, p, target_sens=0.98)
+    def _present_simul_spec(target_sens: float) -> float:
+        if not present_danger or (y == 0).sum() == 0:
+            return float("nan")
+        # Lowest threshold achieving >= target_sens on EVERY present dangerous class simultaneously
+        thrs = []
+        for dc in present_danger:
+            sc = p[cls == dc]
+            if len(sc) == 0:
+                continue
+            q_val = float(np.quantile(sc, max(0.0, 1.0 - target_sens), method="lower"))
+            thrs.append(q_val)
+        if not thrs:
+            return float("nan")
+        thr = min(thrs)
+        return float((p[y == 0] < thr).mean())
+
+    spec95_sim = _present_simul_spec(0.95)
+    spec98_sim = _present_simul_spec(0.98)
     spec98_glob, _ = global_spec_at_sens(y, p, target_sens=0.98)
 
     # Cross-fitted / in-cohort monotonic Platt calibration for apples-to-apples NLL/Brier/ECE comparison
@@ -2012,7 +2038,11 @@ def main():
             try:
                 dfp = _run_single_model(mkey, dname, mdf)
             except Exception as exc:
+                import traceback
                 print(f"[WARN] {mkey} failed on {dname}: {exc}", flush=True)
+                if mkey.startswith("ANDRY_V57b_"):
+                    traceback.print_exc()
+                    raise
                 continue
             if dfp is None:
                 continue

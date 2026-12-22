@@ -1191,7 +1191,13 @@ def test_benchmark_arena_zero_leakage_and_leaderboard():
         evaluate_benchmark_predictions,
         generate_benchmark_figures,
     )
-    from src.v5.config import CLASS_ORDER
+    from src.v5.config import CLASS_ORDER, V5ExperimentConfig
+    from src.v5.train_v5 import get_preset_config
+
+    # 0. V5ExperimentConfig.from_dict round-trip for frozen V5.7b checkpoints
+    for p_name in ("v57b_lora", "v57b_convnext"):
+        pcfg = get_preset_config(p_name)
+        assert V5ExperimentConfig.from_dict(pcfg.to_dict()).to_dict() == pcfg.to_dict()
 
     # 1. All 8 classes have non-empty dermatoscopic prompts
     assert set(ZERO_SHOT_CLASS_PROMPTS.keys()) == set(CLASS_ORDER)

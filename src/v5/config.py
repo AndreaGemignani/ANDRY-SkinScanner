@@ -212,3 +212,22 @@ class V5ExperimentConfig:
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "V5ExperimentConfig":
+        """Reconstructs a V5ExperimentConfig from a saved checkpoint dict, ignoring unknown legacy/future keys."""
+        from dataclasses import fields
+
+        def _load_sub(sub_cls, raw):
+            if not isinstance(raw, dict):
+                return sub_cls()
+            valid = {f.name for f in fields(sub_cls)}
+            return sub_cls(**{k: v for k, v in raw.items() if k in valid})
+
+        return cls(
+            experiment_name=str(data.get("experiment_name", "V5_LOADED")),
+            image=_load_sub(ImagePipelineConfig, data.get("image")),
+            model=_load_sub(ModelConfig, data.get("model")),
+            loss=_load_sub(LossConfig, data.get("loss")),
+            train=_load_sub(TrainConfig, data.get("train")),
+        )

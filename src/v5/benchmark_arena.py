@@ -91,6 +91,7 @@ DATASET_URLS: Dict[str, Dict[str, str]] = {
     },
     "PH2": {
         "bundle_zip": "https://zenodo.org/records/17498821/files/PH2.zip",
+        "metadata_txt": "https://raw.githubusercontent.com/vikaschouhan/PH2-dataset/master/PH2_dataset.txt",
         "expected_md5": "a37f6a83c777ca861f055fdf49757991",
     },
 }
@@ -326,7 +327,7 @@ def prepare_isic2018_test(data_root: str) -> pd.DataFrame:
     os.makedirs(img_dir, exist_ok=True)
     os.makedirs(gt_dir, exist_ok=True)
 
-    gt_csvs = list(pathlib.Path(gt_dir).glob("*.csv"))
+    gt_csvs = list(pathlib.Path(gt_dir).rglob("*.csv"))
     if not gt_csvs:
         gt_zip = _download_file(DATASET_URLS["ISIC2018_Test"]["gt_zip"], os.path.join(ds_dir, "ISIC2018_Task3_Test_GroundTruth.zip"))
         with zipfile.ZipFile(gt_zip) as zf:
@@ -417,45 +418,56 @@ def prepare_ph2(data_root: str) -> pd.DataFrame:
     """
     ds_dir = os.path.join(data_root, "PH2")
     os.makedirs(ds_dir, exist_ok=True)
-    bmp_or_img = [
-        p for p in pathlib.Path(ds_dir).rglob("*")
-        if p.suffix.lower() in (".bmp", ".jpg", ".jpeg", ".png")
-        and "lesion" not in p.name.lower()
-        and "mask" not in p.name.lower()
-        and p.stem.upper().startswith("IMD")
-    ]
-    if len(bmp_or_img) < 200:
-        pzip = _download_file(DATASET_URLS["PH2"]["bundle_zip"], os.path.join(ds_dir, "PH2.zip"))
-        with zipfile.ZipFile(pzip) as zf:
-            zf.extractall(ds_dir)
-        bmp_or_img = [
+
+    def _find_ph2_imgs() -> List[pathlib.Path]:
+        return [
             p for p in pathlib.Path(ds_dir).rglob("*")
             if p.suffix.lower() in (".bmp", ".jpg", ".jpeg", ".png")
             and "lesion" not in p.name.lower()
             and "mask" not in p.name.lower()
+            and "/trainy/" not in str(p).lower().replace("\\", "/")
             and p.stem.upper().startswith("IMD")
         ]
 
-    # Map IMDxxx -> image path (prefer Dermoscopic_Image subfolder if present)
+    bmp_or_img = _find_ph2_imgs()
+    if len(bmp_or_img) < 200:
+        pzip = _download_file(DATASET_URLS["PH2"]["bundle_zip"], os.path.join(ds_dir, "PH2.zip"))
+        with zipfile.ZipFile(pzip) as zf:
+            zf.extractall(ds_dir)
+        bmp_or_img = _find_ph2_imgs()
+
+    # Map IMDxxx -> image path (prefer Dermoscopic_Image or trainx subfolder if present)
     path_by_id: Dict[str, str] = {}
     for p in sorted(bmp_or_img):
         m = re.search(r"(IMD\d{3})", p.stem.upper())
         if not m:
             continue
         iid = m.group(1)
-        if iid not in path_by_id or "dermoscopic" in str(p).lower():
+        p_low = str(p).lower()
+        if iid not in path_by_id or "dermoscopic" in p_low or "trainx" in p_low:
             path_by_id[iid] = str(p)
 
-    # Locate PH2 metadata (xlsx / csv / txt)
-    label_by_id: Dict[str, str] = {}
+    # Ensure official PH2_dataset.txt metadata is present (Zenodo PH2.zip only includes BMPs & masks)
     meta_files = list(pathlib.Path(ds_dir).rglob("*.txt")) + list(pathlib.Path(ds_dir).rglob("*.csv")) + list(pathlib.Path(ds_dir).rglob("*.xlsx"))
+    if not meta_files:
+        meta_txt = _download_file(
+            DATASET_URLS["PH2"]["metadata_txt"],
+            os.path.join(ds_dir, "PH2_dataset.txt"),
+        )
+        meta_files = [pathlib.Path(meta_txt)]
+
+    # Locate PH2 metadata (txt / csv / xlsx)
+    label_by_id: Dict[str, str] = {}
     for mf in meta_files:
         if mf.suffix.lower() == ".txt":
             txt = mf.read_text(encoding="utf-8", errors="ignore")
             for line in txt.splitlines():
                 if "IMD" not in line.upper():
                     continue
-                parts = [x.strip() for x in line.strip("|").split("|")]
+                # Official PH2_dataset.txt uses '||' between major sections:
+                # || Name || Histological Diagnosis || Clinical Diagnosis (0=Common, 1=Atypical, 2=Melanoma) || ...
+                sep = "||" if "||" in line else "|"
+                parts = [x.strip() for x in line.strip().strip("|").split(sep)]
                 if len(parts) >= 3 and re.match(r"IMD\d{3}", parts[0].upper()):
                     iid = parts[0].upper()
                     diag = parts[2].strip()
@@ -495,7 +507,10 @@ def prepare_ph2(data_root: str) -> pd.DataFrame:
         for iid in sorted(path_by_id.keys())
         if iid in label_by_id
     ]
-    assert len(rows) >= 190, f"PH2 parsing incomplete: found {len(rows)} labeled images in {ds_dir}"
+    n_mel = sum(1 for r in rows if r["class_v3"] == "MEL")
+    assert len(rows) == 200 and n_mel == 40, (
+        f"PH2 integrity check failed: got {len(rows)} rows ({n_mel} MEL), expected 200 (40 MEL) in {ds_dir}"
+    )
     return _standardize_manifest(pd.DataFrame(rows), "PH2")
 
 

@@ -1097,19 +1097,28 @@ def build_llm_style_leaderboard_markdown(
     rows: List[Dict[str, Any]] = []
     for model_key, ds_map in results.items():
         meta = MODEL_METADATA.get(model_key, {"display_name": model_key, "family": "Model", "train_data": "Custom"})
-        aucs = [ds_map[d]["metrics"]["roc_auc"] for d in active_main if d in ds_map and math.isfinite(ds_map[d]["metrics"]["roc_auc"])]
-        mels = [ds_map[d]["metrics"]["auc_MEL_vs_lower"] for d in active_main if d in ds_map and math.isfinite(ds_map[d]["metrics"]["auc_MEL_vs_lower"])]
-        sp98s = [ds_map[d]["metrics"]["spec98_simul"] for d in active_main if d in ds_map and math.isfinite(ds_map[d]["metrics"]["spec98_simul"])]
-        nlls = [ds_map[d]["metrics"]["cal_nll"] for d in active_main if d in ds_map and math.isfinite(ds_map[d]["metrics"]["cal_nll"])]
-        bacs = [ds_map[d]["metrics"]["balanced_accuracy"] for d in active_main if d in ds_map and math.isfinite(ds_map[d]["metrics"]["balanced_accuracy"])]
 
-        arena_auc = float(np.mean(aucs)) if aucs else float("nan")
-        arena_mel = float(np.mean(mels)) if mels else float("nan")
-        arena_sp98 = float(np.mean(sp98s)) if sp98s else float("nan")
-        arena_nll = float(np.mean(nlls)) if nlls else float("nan")
-        arena_bac = float(np.mean(bacs)) if bacs else float("nan")
+        def _weighted_mean(metric_key: str) -> float:
+            num, den = 0.0, 0.0
+            for d in active_main:
+                if d not in ds_map:
+                    continue
+                m = ds_map[d]["metrics"]
+                v = m.get(metric_key, float("nan"))
+                n_d = float(m.get("n", 0) or 0)
+                if n_d > 0 and v is not None and math.isfinite(float(v)):
+                    num += float(v) * n_d
+                    den += n_d
+            return num / den if den > 0 else float("nan")
 
-        # Composite Arena Score (0-100): 40% AUC + 40% MEL-AUC + 20% Spec@98%
+        arena_auc = _weighted_mean("roc_auc")
+        arena_mel = _weighted_mean("auc_MEL_vs_lower")
+        arena_sp98 = _weighted_mean("spec98_simul")
+        arena_nll = _weighted_mean("cal_nll")
+        arena_bac = _weighted_mean("balanced_accuracy")
+        total_main_n = int(sum(ds_map[d]["metrics"].get("n", 0) for d in active_main if d in ds_map))
+
+        # Sample-weighted Composite Arena Index (0-100): 40% AUC + 40% MEL-AUC + 20% Spec@98% (1 lesion = 1 vote)
         parts = [(0.40, arena_auc), (0.40, arena_mel), (0.20, arena_sp98)]
         valid_parts = [(w, v) for w, v in parts if math.isfinite(v)]
         arena_score = sum(w * v for w, v in valid_parts) / sum(w for w, _ in valid_parts) if valid_parts else float("nan")
@@ -1119,6 +1128,7 @@ def build_llm_style_leaderboard_markdown(
             "display_name": meta["display_name"],
             "family": meta["family"],
             "train_data": meta["train_data"],
+            "total_main_n": total_main_n,
             "arena_score": arena_score,
             "arena_auc": arena_auc,
             "arena_mel": arena_mel,
@@ -1268,14 +1278,15 @@ def _build_scorecard_row_specs(
 
     row_specs: List[Dict[str, Any]] = []
 
-    # Group 1: Composite Arena Summary
+    # Group 1: Sample-Weighted Composite Arena Summary (1 lesion = 1 vote)
     if active_main:
-        n_cohorts = len(active_main)
+        tot_n = max((int(r.get("total_main_n", 0) or sum(r["per_dataset"][d].get("n", 0) for d in active_main if d in r["per_dataset"])) for r in ranked_rows), default=0)
+        n_tag = f"n={tot_n:,} weighted" if tot_n > 0 else "Weighted"
         row_specs.extend([
             {
                 "category": "Arena Index",
                 "benchmark": "Dermoscopy Arena Index",
-                "sub_metric": "Composite",
+                "sub_metric": n_tag,
                 "fmt": "score1",
                 "higher_is_better": True,
                 "get": lambda mk: by_key[mk]["arena_score"] * 100.0 if mk in by_key else float("nan"),
@@ -1283,7 +1294,7 @@ def _build_scorecard_row_specs(
             {
                 "category": "Arena Index",
                 "benchmark": "Zero-Leakage Mean AUC",
-                "sub_metric": f"{n_cohorts}-cohort avg",
+                "sub_metric": "ROC-AUC (w)",
                 "fmt": "pct1",
                 "higher_is_better": True,
                 "get": lambda mk: by_key[mk]["arena_auc"] * 100.0 if mk in by_key else float("nan"),
@@ -1291,10 +1302,18 @@ def _build_scorecard_row_specs(
             {
                 "category": "Arena Index",
                 "benchmark": "Zero-Leakage Mean MEL",
-                "sub_metric": "Melanoma avg",
+                "sub_metric": "MEL AUC (w)",
                 "fmt": "pct1",
                 "higher_is_better": True,
                 "get": lambda mk: by_key[mk]["arena_mel"] * 100.0 if mk in by_key else float("nan"),
+            },
+            {
+                "category": "Arena Index",
+                "benchmark": "Zero-Leakage Multi-Class",
+                "sub_metric": "Bal-Acc (w)",
+                "fmt": "pct1",
+                "higher_is_better": True,
+                "get": lambda mk: by_key[mk]["arena_bac"] * 100.0 if mk in by_key else float("nan"),
             },
         ])
 
@@ -1668,9 +1687,16 @@ def render_gemini_style_scorecard_table(
 
     # Footnote bottom-left (exact reference style)
     has_legacy = any("Legacy" in s["category"] for s in row_specs)
-    legacy_note = " *ISIC 2018 Validation (n=193) shown for V3B continuity only and excluded from Arena Index." if has_legacy else ""
+    n_leg_foot = next(
+        (int(r["per_dataset"]["ISIC2018_Val_Legacy"]["n"]) for r in ranked_rows if "ISIC2018_Val_Legacy" in r["per_dataset"]),
+        193,
+    )
+    legacy_note = (
+        f" *ISIC 2018 Validation (n={n_leg_foot} zero-leakage) shown for V3B continuity only and excluded from Arena Index."
+        if has_legacy else ""
+    )
     footnote = (
-        "Scores are ROC-AUC / MEL-AUC (%) unless otherwise noted. "
+        "Scores are ROC-AUC / MEL-AUC (%) unless otherwise noted; Arena Index is sample-weighted (1 lesion = 1 vote). "
         "Strictly research-only (not clinically validated); 0% train overlap verified; zero smartphone/PAD datasets."
         + legacy_note
     )

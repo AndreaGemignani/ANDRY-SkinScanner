@@ -146,19 +146,19 @@ ZERO_SHOT_CLASS_PROMPTS: Dict[str, List[str]] = {
 # Model registry metadata for transparent LLM-leaderboard badges
 MODEL_METADATA: Dict[str, Dict[str, str]] = {
     "ANDRY_V57b_Ensemble": {
-        "display_name": "ANDRY V5.7b Ensemble (ViT+CNN)",
+        "display_name": "GEMI V5",
         "family": "Supervised Dermoscopy",
         "backbone": "MedSigLIP-448 LoRA + ConvNeXtV2-Base",
         "train_data": "ISIC2019 Train (25,331)",
     },
     "ANDRY_V57b_ConvNeXt": {
-        "display_name": "ANDRY V5.7b ConvNeXtV2",
+        "display_name": "GEMI V5 ConvNeXtV2",
         "family": "Supervised Dermoscopy",
         "backbone": "ConvNeXtV2-Base-22k @448 + Chromophore",
         "train_data": "ISIC2019 Train (25,331)",
     },
     "ANDRY_V57b_LoRA": {
-        "display_name": "ANDRY V5.7b MedSigLIP-LoRA",
+        "display_name": "GEMI V5 MedSigLIP-LoRA",
         "family": "Supervised Dermoscopy",
         "backbone": "MedSigLIP-448 LoRA-r8 + Chromophore",
         "train_data": "ISIC2019 Train (25,331)",
@@ -1032,7 +1032,7 @@ def build_llm_style_leaderboard_markdown(
     rows.sort(key=lambda r: (r["arena_score"] if math.isfinite(r["arena_score"]) else -1.0), reverse=True)
 
     lines = [
-        "# ANDRY / SkinScanner — Zero-Leakage Dermoscopy SOTA Leaderboard",
+        "# GEMI V5 — Zero-Leakage Dermoscopy SOTA Leaderboard",
         "",
         "> **Research only. Not clinically validated. Not a medical device.**  ",
         "> **Domain**: 100% Dermoscopy (zero smartphone / zero PAD-UFES-20).  ",
@@ -1102,7 +1102,7 @@ def build_llm_style_leaderboard_markdown(
 
 
 SCORECARD_MODEL_SPECS: List[Tuple[str, str, str]] = [
-    ("ANDRY_V57b_Ensemble", "ANDRY V5.7b", "ViT+CNN Frozen"),
+    ("ANDRY_V57b_Ensemble", "GEMI V5", "ViT+CNN Frozen"),
     ("DermFM_Zero", "DermFM-Zero", "2026 Derm VLM"),
     ("DermLIP_PanDerm", "DermLIP", "PanDerm ICCV'25"),
     ("MedSigLIP_448_ZeroShot", "MedSigLIP-448", "Zero-Shot VLM"),
@@ -1118,7 +1118,7 @@ def _select_scorecard_columns(
 ) -> List[Tuple[str, str, str]]:
     """
     Orders columns for the Gemini-style SOTA scorecard table:
-      - Featured model (ANDRY V5.7b Ensemble, or fallback ConvNeXt/LoRA) ALWAYS leftmost
+      - Featured model (GEMI V5 Ensemble, or fallback ConvNeXt/LoRA) ALWAYS leftmost
       - Public SOTA dermoscopy/medical VLMs in the middle
       - Previous generation ANDRY V3B (Legacy Final) on the far right for generational delta
     """
@@ -1126,16 +1126,16 @@ def _select_scorecard_columns(
     cols: List[Tuple[str, str, str]] = []
 
     if "ANDRY_V57b_Ensemble" in present:
-        cols.append(("ANDRY_V57b_Ensemble", "ANDRY V5.7b", "ViT+CNN Frozen"))
+        cols.append(("ANDRY_V57b_Ensemble", "GEMI V5", "ViT+CNN Frozen"))
         if include_individual_v57b:
             if "ANDRY_V57b_ConvNeXt" in present:
-                cols.append(("ANDRY_V57b_ConvNeXt", "V5.7b ConvNeXt", "CNN Expert"))
+                cols.append(("ANDRY_V57b_ConvNeXt", "GEMI V5 ConvNeXt", "CNN Expert"))
             if "ANDRY_V57b_LoRA" in present:
-                cols.append(("ANDRY_V57b_LoRA", "V5.7b LoRA", "ViT Expert"))
+                cols.append(("ANDRY_V57b_LoRA", "GEMI V5 LoRA", "ViT Expert"))
     else:
         for fallback_key, title, sub in (
-            ("ANDRY_V57b_ConvNeXt", "ANDRY V5.7b", "ConvNeXtV2"),
-            ("ANDRY_V57b_LoRA", "ANDRY V5.7b", "MedSigLIP-LoRA"),
+            ("ANDRY_V57b_ConvNeXt", "GEMI V5", "ConvNeXtV2"),
+            ("ANDRY_V57b_LoRA", "GEMI V5", "MedSigLIP-LoRA"),
         ):
             if fallback_key in present:
                 cols.append((fallback_key, title, sub))
@@ -1625,7 +1625,7 @@ def render_gemini_style_scorecard_table(
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>ANDRY V5.7b — Dermoscopy SOTA Benchmark Scorecard</title>
+<title>GEMI V5 — Dermoscopy SOTA Benchmark Scorecard</title>
 <style>
   body {{ margin: 0; padding: 36px 42px; background: #FFFFFF; color: #111827; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; }}
   .wrap {{ max-width: 1380px; margin: 0 auto; }}
@@ -1735,7 +1735,7 @@ def generate_benchmark_figures(
             ax.text(j, i, txt, ha="center", va="center", color=color, fontsize=9.5, fontweight=weight)
 
     ax.set_title(
-        "ANDRY / SkinScanner — Zero-Leakage Dermoscopy SOTA Leaderboard (%)\n"
+        "GEMI V5 — Zero-Leakage Dermoscopy SOTA Leaderboard (%)\n"
         "Research-only benchmark (0% train overlap verified; zero smartphone/PAD)",
         fontsize=12, fontweight="bold", pad=22,
     )

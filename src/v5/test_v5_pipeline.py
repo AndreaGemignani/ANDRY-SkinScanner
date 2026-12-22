@@ -1272,7 +1272,7 @@ def test_benchmark_arena_zero_leakage_and_leaderboard():
             assert "fig0_sota_scorecard_table.pdf" in basenames
             assert "fig0_sota_scorecard_table.html" in basenames
             html_txt = open(os.path.join(td, "fig0_sota_scorecard_table.html"), encoding="utf-8").read()
-            assert html_txt.index("ANDRY V5.7b") < html_txt.index("DermFM-Zero")
+            assert html_txt.index("GEMI V5") < html_txt.index("DermFM-Zero")
     except ImportError:
         pass
 

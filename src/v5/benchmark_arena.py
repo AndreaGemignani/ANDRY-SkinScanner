@@ -840,6 +840,12 @@ def predict_zeroshot_openclip(
     hub_ref = hf_hub_id if hf_hub_id.startswith("hf-hub:") else f"hf-hub:{hf_hub_id}"
     model, _, preprocess = open_clip.create_model_and_transforms(hub_ref)
     tokenizer = open_clip.get_tokenizer(hub_ref)
+    inner_tok = getattr(tokenizer, "tokenizer", None)
+    if inner_tok is not None and not hasattr(inner_tok, "batch_encode_plus"):
+        import types
+        def _inst_batch_encode_plus(self, batch_text_or_text_pairs, **kwargs):
+            return self(batch_text_or_text_pairs, **kwargs)
+        inner_tok.batch_encode_plus = types.MethodType(_inst_batch_encode_plus, inner_tok)
     model = model.to(device).eval()
 
     class_embeds = []
@@ -1367,13 +1373,17 @@ def _build_scorecard_row_specs(
             },
         ])
 
-    # Group 5: Legacy Continuity (ISIC2018 Val n=193, excluded from Arena Index)
+    # Group 5: Legacy Continuity (ISIC2018 Val, excluded from Arena Index)
     if "ISIC2018_Val_Legacy" in all_ds:
+        n_leg = next(
+            (int(r["per_dataset"]["ISIC2018_Val_Legacy"]["n"]) for r in ranked_rows if "ISIC2018_Val_Legacy" in r["per_dataset"]),
+            193,
+        )
         row_specs.extend([
             {
                 "category": "Legacy*",
                 "benchmark": "ISIC 2018 Val*",
-                "sub_metric": "ROC-AUC (n=193)",
+                "sub_metric": f"ROC-AUC (n={n_leg})",
                 "fmt": "pct1",
                 "higher_is_better": True,
                 "get": _ds_getter("ISIC2018_Val_Legacy", "roc_auc"),
@@ -1381,7 +1391,7 @@ def _build_scorecard_row_specs(
             {
                 "category": "Legacy*",
                 "benchmark": "ISIC 2018 Val MEL*",
-                "sub_metric": "MEL AUC (n=193)",
+                "sub_metric": f"MEL AUC (n={n_leg})",
                 "fmt": "pct1",
                 "higher_is_better": True,
                 "get": _ds_getter("ISIC2018_Val_Legacy", "auc_MEL_vs_lower"),
@@ -1995,8 +2005,14 @@ def main():
     def _run_single_model(mkey: str, dname: str, mdf: pd.DataFrame) -> Optional[pd.DataFrame]:
         csv_p = os.path.join(preds_dir, f"{mkey}__{dname}.csv")
         if os.path.isfile(csv_p):
-            print(f"[CACHE] Reusing {csv_p}", flush=True)
-            return pd.read_csv(csv_p)
+            cached_df = pd.read_csv(csv_p)
+            target_ids = set(mdf["image_id"].astype(str))
+            cached_ids = set(cached_df["image_id"].astype(str))
+            if target_ids.issubset(cached_ids):
+                aligned = cached_df[cached_df["image_id"].astype(str).isin(target_ids)].copy().reset_index(drop=True)
+                print(f"[CACHE] Reusing {csv_p} (aligned n={len(aligned)}/{len(cached_df)})", flush=True)
+                return aligned
+            print(f"[CACHE][STALE] {csv_p} missing {len(target_ids - cached_ids)} IDs -> recomputing.", flush=True)
 
         t0 = time.perf_counter()
         if mkey == "ANDRY_V57b_LoRA":

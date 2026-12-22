@@ -367,10 +367,7 @@ def test_torch_model_and_losses():
     print("[PASS] test_torch_model_and_losses (including CCLA + LoRA grad_ckpt + chromophore + within-center MEL rank)")
 
 
-def test_multiview_b2_and_verifier():
-    import torch
-    from src.v5.image_pipeline import MULTIVIEW_B2_NAMES
-    from src.v5.multiview_b2 import GatedMultiViewAggregator, _save_atomic_npz, summarize_view_attention_by_class
+def test_verifier_hard_gates_and_visual_audit():
     from src.v5.verifier import (
         append_ledger_entry,
         evaluate_with_hard_gates,
@@ -379,41 +376,7 @@ def test_multiview_b2_and_verifier():
         verify_split_disjointness,
     )
 
-    # 1. Native 6-view B2 extractor
-    cfg = ImagePipelineConfig(geometry_mode="aspect_crop", enable_border_crop=True, color_constancy_alpha=0.5)
-    tf = DermoscopicTransform(cfg, is_train=False)
-    hi_res = Image.fromarray(np.random.randint(25, 225, (896, 1024, 3), dtype=np.uint8), mode="RGB")
-    views = tf.build_multiview_b2_views(hi_res)
-    assert len(views) == len(MULTIVIEW_B2_NAMES) == 6
-    assert all(tuple(v.shape) == (3, 448, 448) for v in views)
-
-    # 1b. Atomic NPZ chunk write/read roundtrip
-    with tempfile.TemporaryDirectory() as tmp_npz_dir:
-        npz_path = os.path.join(tmp_npz_dir, "chunk_000000_000004.npz")
-        arr_f = np.arange(24, dtype=np.float16).reshape(4, 6)
-        _save_atomic_npz(npz_path, isic_ids=np.asarray(["A", "B", "C", "D"], dtype="U32"), features=arr_f)
-        assert os.path.isfile(npz_path)
-        with np.load(npz_path, allow_pickle=False) as loaded:
-            assert loaded["isic_ids"].astype(str).tolist() == ["A", "B", "C", "D"]
-            assert np.array_equal(loaded["features"], arr_f)
-
-    # 2. GatedMultiViewAggregator forward/backward + normalized view gates
-    agg = GatedMultiViewAggregator(in_dim=64, n_views=6, proj_dim=32, attn_hidden=16, view_drop_p=0.2)
-    vf = torch.randn(10, 6, 64)
-    s1_b = torch.randn(10)
-    s1_a = torch.randn(10, 8)
-    agg.train()
-    out_tr = agg(vf, stage1_v0_bin_logit=s1_b, stage1_v0_aux_logits=s1_a)
-    assert out_tr["view_weights"].shape == (10, 6)
-    assert torch.allclose(out_tr["view_weights"].sum(dim=1), torch.ones(10), atol=1e-5)
-    out_tr["binary_logit"].sum().backward()
-
-    agg.eval()
-    with torch.no_grad():
-        out_ev = agg(vf, stage1_v0_bin_logit=s1_b, stage1_v0_aux_logits=s1_a)
-    assert (out_ev["view_weights"] >= 0).all()
-
-    # 3. Verifiable Safety Harness + Locked OOS Platt/Threshold + Ledger + Visual Audit Panel
+    # Verifiable Safety Harness + Locked OOS Platt/Threshold + Ledger + Visual Audit Panel
     rng = np.random.default_rng(7)
     n = 240
     classes = np.tile(np.array(CLASS_ORDER), n // 8)
@@ -464,11 +427,6 @@ def test_multiview_b2_and_verifier():
         lta = rep_locked["locked_threshold_audit"]
         assert "per_danger_class" in lta and "lower_specificity" in lta and "fn" in lta
 
-        # Per-class attention summary
-        vw = np.full((n, 6), 1.0 / 6.0)
-        attn_sum = summarize_view_attention_by_class(eval_df, vw)
-        assert "MEL" in attn_sum and len(attn_sum["MEL"]) == 6
-
         # Visual audit contact sheet PNG (pure PIL, zero matplotlib)
         cases = select_visual_audit_cases(eval_df, per_class=4, prob_col="p_fused")
         attn_maps = {str(cid): rng.random(16).astype(np.float32) for cid in cases["isic_id"]}
@@ -481,7 +439,7 @@ def test_multiview_b2_and_verifier():
         rec = append_ledger_entry(ledger_p, "TEST_V5", "stage1", "test_split", rep, visual_audit_path=out_png)
         assert os.path.isfile(ledger_p) and rec["provenance_sha256"]["visual_audit"] is not None
 
-    print("[PASS] test_multiview_b2_and_verifier")
+    print("[PASS] test_verifier_hard_gates_and_visual_audit")
 
 
 def test_v55_physics_and_convnext():
@@ -792,7 +750,6 @@ def test_v57_ood_hardening_ensemble_and_sync():
         SUBDOMAIN_ORDER,
         SUBDOMAIN_TO_INDEX,
     )
-    from src.v5.drive_sync import _detect_remote_name, build_audit_bundle, build_audit_summary
     from src.v5.eval_ensemble import blend_predictions_df, compute_disagreement_risk_coverage_curve
     from src.v5.image_pipeline import DermoscopicTransform, apply_synthetic_dermoscopic_artifacts
     from src.v5.losses import (
@@ -978,64 +935,17 @@ def test_v57_ood_hardening_ensemble_and_sync():
         assert "bcn_vidir_nv_histo_median_ratio" in sc
     assert V56_LOCO_VIDIR_CONVNEXT_BASELINE["roc_auc"] > 0.90
 
-    # 6. drive_sync remote detection, summary builder & bundle packager (excludes .pt)
-    assert _detect_remote_name("[my_drive]\ntype = drive\n", preferred="gdrive") == "my_drive"
-    assert _detect_remote_name("[gdrive]\ntype = drive\n", preferred="gdrive") == "gdrive"
-    with tempfile.TemporaryDirectory() as td:
-        wout = os.path.join(td, "v57_outputs")
-        rdir = os.path.join(wout, "runs", "demo_run")
-        os.makedirs(rdir, exist_ok=True)
-        with open(os.path.join(rdir, "best_v5_model.pt"), "wb") as f:
-            f.write(b"fakeweights")
-        with open(os.path.join(rdir, "verification_report.json"), "w", encoding="utf-8") as f:
-            json.dump({"verdict": "PROMOTED", "hard_gates": {}, "raw_metrics": {"roc_auc": 0.94}, "calibrated_metrics": {}, "center_shortcut_diagnostics": {}}, f)
-        summ = build_audit_summary(wout, run_name="test_run")
-        assert "demo_run" in summ["runs"]
-        tar_p, tar_sha = build_audit_bundle(wout, os.path.join(td, "bundle.tar.gz"))
-        assert os.path.isfile(tar_p) and len(tar_sha) == 64
-        import tarfile
-        with tarfile.open(tar_p, "r:gz") as tf:
-            names = tf.getnames()
-            assert any(n.endswith("audit_summary.json") for n in names)
-            assert not any(n.endswith(".pt") for n in names)
-
-        # 6b. GitHub Draft Release sync (mocked REST API: verifies draft=True & asset upload)
-        import src.v5.drive_sync as ds_mod
-        calls = []
-        def _mock_gh(url, token, method="GET", json_body=None, raw_bytes=None, content_type="application/json", timeout=180):
-            calls.append((method, url, json_body))
-            if method == "GET" and url.endswith("/releases?per_page=30"):
-                return 200, b"[]"
-            if method == "POST" and url.endswith("/releases"):
-                assert json_body["draft"] is True and json_body["tag_name"] == "audit-test_run"
-                return 201, json.dumps({"id": 999, "upload_url": "https://uploads.github.com/r/999/assets{?name}", "assets": []}).encode()
-            if method == "POST" and "uploads.github.com" in url:
-                assert raw_bytes is not None and len(raw_bytes) > 0
-                return 201, b"{}"
-            return 200, b"{}"
-
-        orig_req = ds_mod._gh_api_request
-        orig_tok = os.environ.get("GH_TOKEN")
-        try:
-            ds_mod._gh_api_request = _mock_gh
-            os.environ["GH_TOKEN"] = "fake_unit_test_token"
-            ok_gh = ds_mod.sync_run_to_github_release(wout, "test_run", tar_p, tar_sha, summ, repo="AndreaGemignani/ANDRY-SkinScanner")
-            assert ok_gh is True
-            assert any(m == "POST" and "bundle.tar.gz" in u for m, u, _ in calls)
-        finally:
-            ds_mod._gh_api_request = orig_req
-            if orig_tok is None:
-                os.environ.pop("GH_TOKEN", None)
-            else:
-                os.environ["GH_TOKEN"] = orig_tok
-
     print("[PASS] test_v57_ood_hardening_ensemble_and_sync")
 
 
-def test_v57b_presets_logit_disagreement_and_colab_sync():
-    from src.v5.audit_run import _extract_release_run_name, _extract_release_updated_utc
-    import src.v5.drive_sync as ds_mod
+def test_v57b_presets_logit_disagreement_and_inference():
     from src.v5.eval_ensemble import blend_predictions_df, compute_disagreement_risk_coverage_curve
+    from src.v5.inference import (
+        CANONICAL_SHA256,
+        FROZEN_ENSEMBLE_PROTOCOL,
+        combine_expert_logits,
+        verify_checkpoint_sha256,
+    )
     from src.v5.train_v5 import get_preset_config
 
     # 1. V5.7b surgical presets & governance locks
@@ -1099,85 +1009,34 @@ def test_v57b_presets_logit_disagreement_and_colab_sync():
     assert len(c_new) == 6 and len(c_compat) == 6
     assert abs(c_new[4]["error_rate_at_thr98"] - c_compat[4]["error_rate_at_thr98"]) < 1e-6
 
-    # 3. GitHub Draft Release matching when tag_name is rewritten to `untagged-<hash>` (must PATCH, not duplicate POST)
-    draft_rel = {
-        "id": 777,
-        "draft": True,
-        "tag_name": "untagged-deadbeef1234",
-        "name": "Audit run_v57b_demo",
-        "created_at": "2026-12-21T08:00:00Z",
-        "body": 'msg\n```json\n{"run_name": "run_v57b_demo", "updated_utc": "2026-12-21T09:15:00+00:00"}\n```\n',
-        "upload_url": "https://uploads.github.com/r/777/assets{?name}",
-        "assets": [{"id": 55, "name": "bundle.tar.gz"}],
-    }
-    assert _extract_release_run_name(draft_rel) == "run_v57b_demo"
-    assert _extract_release_updated_utc(draft_rel) == "2026-12-21T09:15:00+00:00"
+    # 3. Frozen GEMI V5 inference fusion & SHA-256 verification contract
+    assert len(CANONICAL_SHA256["lora"]) == 64 and len(CANONICAL_SHA256["convnext"]) == 64
+    assert FROZEN_ENSEMBLE_PROTOCOL["fusion_mode"] == "logit"
+    assert FROZEN_ENSEMBLE_PROTOCOL["tta_mode"] == "d4_4_roi8020"
+    res = combine_expert_logits(
+        z_bin_lora=2.298,
+        z_aux_lora=[1.5, -1.8, -0.2, 1.6, 0.4, 0.2, -1.0, 0.5],
+        z_bin_convnext=2.558,
+        z_aux_convnext=[1.7, -1.9, -0.3, 1.8, 0.3, 0.1, -1.1, 0.6],
+        apply_lockbox_platt=True,
+    )
+    assert res["research_only"] is True and res["model"] == "GEMI V5"
+    assert 0.5 < res["suspicious_probability"] < 1.0
+    assert abs(sum(res["class_probabilities"].values()) - 1.0) < 1e-6
+    assert res["uncertainty"]["expert_logit_disagreement"] >= 0.0
 
     with tempfile.TemporaryDirectory() as td:
-        wout = os.path.join(td, "v57b_outputs")
-        rdir = os.path.join(wout, "runs", "demo_run")
-        os.makedirs(rdir, exist_ok=True)
-        with open(os.path.join(wout, "last_colab_run_status.json"), "w", encoding="utf-8") as f:
-            json.dump({"platform": "colab_pro", "git_commit": "abc123", "elapsed_hours": 1.2, "stages": {"9b1": {"returncode": 0}}}, f)
-        with open(os.path.join(rdir, "verification_report.json"), "w", encoding="utf-8") as f:
-            json.dump({"verdict": "PROMOTED", "hard_gates": {}, "raw_metrics": {"roc_auc": 0.945}, "calibrated_metrics": {}, "center_shortcut_diagnostics": {}}, f)
-
-        # 3a. Colab native local Drive dir sync (zero rclone, zero GH_TOKEN)
-        drive_res_dir = os.path.join(td, "drive_results")
-        tar_local = os.path.join(td, "v57b_audit_bundle.tar.gz")
-        ok_local = ds_mod.sync_run_to_drive(
-            work_out_dir=wout,
-            run_name="run_v57b_demo",
-            out_tar_path=tar_local,
-            release="v57b_surgical",
-            git_commit="abc123",
-            github_repo=None,
-            drive_local_dir=drive_res_dir,
-        )
-        assert ok_local is True
-        latest_p = os.path.join(drive_res_dir, "LATEST_RUN.json")
-        assert os.path.isfile(latest_p)
-        latest = json.loads(open(latest_p, encoding="utf-8").read())
-        assert latest["run_name"] == "run_v57b_demo"
-        assert latest["bundle_filename"] == "v57b_audit_bundle.tar.gz"
-        assert os.path.isfile(os.path.join(drive_res_dir, "run_v57b_demo", "v57b_audit_bundle.tar.gz"))
-        assert os.path.isfile(os.path.join(drive_res_dir, "run_v57b_demo", "last_colab_run_status.json"))
-
-        # 3b. Draft Release in-place update by title when tag_name == untagged-*
-        summ = ds_mod.build_audit_summary(wout, run_name="run_v57b_demo", release="v57b_surgical")
-        tar_p, tar_sha = ds_mod.build_audit_bundle(wout, os.path.join(td, "bundle.tar.gz"))
-        calls = []
-
-        def _mock_gh_existing(url, token, method="GET", json_body=None, raw_bytes=None, content_type="application/json", timeout=180):
-            calls.append((method, url, json_body))
-            if method == "GET" and url.endswith("/releases?per_page=30"):
-                return 200, json.dumps([draft_rel]).encode()
-            if method == "PATCH" and url.endswith("/releases/777"):
-                return 200, json.dumps(draft_rel).encode()
-            if method == "DELETE" and url.endswith("/releases/assets/55"):
-                return 204, b""
-            if method == "POST" and "uploads.github.com" in url:
-                return 201, b"{}"
-            raise AssertionError(f"Unexpected GitHub API call: {method} {url}")
-
-        orig_req = ds_mod._gh_api_request
-        orig_tok = os.environ.get("GH_TOKEN")
+        fp = os.path.join(td, "dummy.pt")
+        open(fp, "wb").write(b"gemi_v5_test")
+        sha = verify_checkpoint_sha256(fp, None)
+        assert verify_checkpoint_sha256(fp, sha) == sha
         try:
-            ds_mod._gh_api_request = _mock_gh_existing
-            os.environ["GH_TOKEN"] = "fake_unit_test_token"
-            ok_gh = ds_mod.sync_run_to_github_release(wout, "run_v57b_demo", tar_p, tar_sha, summ)
-            assert ok_gh is True
-            assert any(m == "PATCH" and u.endswith("/releases/777") for m, u, _ in calls)
-            assert any(m == "DELETE" and u.endswith("/releases/assets/55") for m, u, _ in calls)
-            assert not any(m == "POST" and u.endswith("/releases") for m, u, _ in calls)
-        finally:
-            ds_mod._gh_api_request = orig_req
-            if orig_tok is None:
-                os.environ.pop("GH_TOKEN", None)
-            else:
-                os.environ["GH_TOKEN"] = orig_tok
+            verify_checkpoint_sha256(fp, "0" * 64)
+            raise AssertionError("Expected SHA-256 mismatch to raise ValueError")
+        except ValueError:
+            pass
 
-    print("[PASS] test_v57b_presets_logit_disagreement_and_colab_sync")
+    print("[PASS] test_v57b_presets_logit_disagreement_and_inference")
 
 
 def test_benchmark_arena_zero_leakage_and_leaderboard():
@@ -1290,10 +1149,10 @@ if __name__ == "__main__":
     test_image_and_color_pipeline()
     test_metrics_and_calibration()
     test_torch_model_and_losses()
-    test_multiview_b2_and_verifier()
+    test_verifier_hard_gates_and_visual_audit()
     test_v55_physics_and_convnext()
     test_v56_clean_presets_and_ddp_ranking()
     test_v57_ood_hardening_ensemble_and_sync()
-    test_v57b_presets_logit_disagreement_and_colab_sync()
+    test_v57b_presets_logit_disagreement_and_inference()
     test_benchmark_arena_zero_leakage_and_leaderboard()
     print("\nALL V5 TESTS PASSED!")

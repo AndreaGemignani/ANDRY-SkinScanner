@@ -1,0 +1,161 @@
+{
+  "version": "V5_CLEAN_SPLITS_V1",
+  "domain": "ISIC2019_DERMOSCOPY_ONLY",
+  "pad_rows": 0,
+  "isic2018_val_rows": 0,
+  "n_images": 25331,
+  "orig_n_groups": 13883,
+  "v5_n_groups": 13866,
+  "dup_cos_threshold": 0.98,
+  "n_merged_cross_group_pairs": 24,
+  "n_merged_components": 17,
+  "cross_fold_group_conflicts": 0,
+  "cross_fold_embedding_duplicates_at_threshold": 0,
+  "seed": 20261215,
+  "ablation_protocol": {
+    "ablation_train_folds": [
+      1,
+      2,
+      3
+    ],
+    "ablation_val_fold": 4,
+    "locked_internal_confirm_fold": 5,
+    "ablation_train_n": 15199,
+    "ablation_val_n": 5066,
+    "locked_confirm_n": 5066
+  },
+  "outer_folds": [
+    {
+      "fold": 1,
+      "n": 5066,
+      "groups": 2773,
+      "suspicious_rate": 0.36873,
+      "class_counts": {
+        "MEL": 905,
+        "NV": 2574,
+        "BCC": 664,
+        "AKIEC": 174,
+        "BKL": 526,
+        "DF": 48,
+        "VASC": 50,
+        "SCC": 125
+      },
+      "center_counts": {
+        "BCN": 2483,
+        "VIDIR": 2002,
+        "MSK": 581
+      }
+    },
+    {
+      "fold": 2,
+      "n": 5067,
+      "groups": 2773,
+      "suspicious_rate": 0.36866,
+      "class_counts": {
+        "MEL": 905,
+        "NV": 2575,
+        "BCC": 664,
+        "AKIEC": 173,
+        "BKL": 525,
+        "DF": 48,
+        "VASC": 51,
+        "SCC": 126
+      },
+      "center_counts": {
+        "BCN": 2481,
+        "VIDIR": 2004,
+        "MSK": 582
+      }
+    },
+    {
+      "fold": 3,
+      "n": 5066,
+      "groups": 2774,
+      "suspicious_rate": 0.36854,
+      "class_counts": {
+        "MEL": 903,
+        "NV": 2576,
+        "BCC": 665,
+        "AKIEC": 174,
+        "BKL": 525,
+        "DF": 48,
+        "VASC": 50,
+        "SCC": 125
+      },
+      "center_counts": {
+        "BCN": 2484,
+        "VIDIR": 2002,
+        "MSK": 580
+      }
+    },
+    {
+      "fold": 4,
+      "n": 5066,
+      "groups": 2772,
+      "suspicious_rate": 0.36873,
+      "class_counts": {
+        "MEL": 905,
+        "NV": 2575,
+        "BCC": 665,
+        "AKIEC": 173,
+        "BKL": 525,
+        "DF": 47,
+        "VASC": 51,
+        "SCC": 125
+      },
+      "center_counts": {
+        "BCN": 2482,
+        "VIDIR": 2004,
+        "MSK": 580
+      }
+    },
+    {
+      "fold": 5,
+      "n": 5066,
+      "groups": 2774,
+      "suspicious_rate": 0.36893,
+      "class_counts": {
+        "MEL": 904,
+        "NV": 2575,
+        "BCC": 665,
+        "AKIEC": 173,
+        "BKL": 523,
+        "DF": 48,
+        "VASC": 51,
+        "SCC": 127
+      },
+      "center_counts": {
+        "BCN": 2483,
+        "VIDIR": 2003,
+        "MSK": 580
+      }
+    }
+  ],
+  "loco_splits": {
+    "BCN": {
+      "train_n": 12918,
+      "test_n": 12413,
+      "test_mel_n": 2857,
+      "test_pos_rate": 0.55055,
+      "cross_group_overlap": 0
+    },
+    "VIDIR": {
+      "train_n": 15316,
+      "test_n": 10015,
+      "test_mel_n": 1113,
+      "test_pos_rate": 0.19511,
+      "cross_group_overlap": 0
+    },
+    "MSK": {
+      "train_n": 22428,
+      "test_n": 2903,
+      "test_mel_n": 552,
+      "test_pos_rate": 0.19015,
+      "cross_group_overlap": 0
+    }
+  },
+  "artifact_sha256": {
+    "v5_clean_splits.npz": "53314e8a2f902a4366d9ee102428893e85ed02d39328c4cc7e86c266b53bb636",
+    "v5_split_assignments.csv": "4333e32a3ec99fc8e8ad98bb4a73476fd1600bde209b6fcb88c02e4f6f4fe224"
+  }
+}
